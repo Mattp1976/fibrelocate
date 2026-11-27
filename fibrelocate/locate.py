@@ -357,6 +357,8 @@ def scale_candidates(ir, region="gb"):
         return [1.0, 0.001, 0.01, 0.0254]
     base = ir.unit_m                                   # paper metres per W unit
     std = STD_SCALES.get(region, STD_SCALES["gb"])
+    if ir.scale_hint and getattr(ir, "scale_locked", False):
+        return [base * ir.scale_hint]                # scale settled across the drawing set
     if ir.scale_hint:
         c = [base * ir.scale_hint]
         if ir.kind == "raster":                      # paper size assumed: allow other A-sizes
@@ -433,7 +435,7 @@ def stated_scale_ok(ir, H, tol=0.12):
     if not (ir.scale_hint and ir.unit_m) or ir.is_schematic or ir.kind == "dxf":
         return None
     r = decompose_similarity(H)[0] / (ir.unit_m * ir.scale_hint)
-    fs = (1.0, 2.0, 0.5) + ((0.707, 1.414) if ir.kind == "raster" else ())
+    fs = (1.0,) if getattr(ir, "scale_locked", False) else (1.0, 2.0, 0.5) + ((0.707, 1.414) if ir.kind == "raster" else ())
     return min(abs(r / f - 1) for f in fs) < tol
 
 
@@ -441,6 +443,13 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     log = log if log is not None else []
     progress = progress or (lambda *a: None)
     obs = street_observations(R, ir.map_texts)
+    if len([o for o in obs if not o["dup"]]) < 3 and getattr(ir, "ocr_map", None):
+        try:
+            if ir.ocr_map():
+                obs = street_observations(R, ir.map_texts)
+                log.append("few street names in the PDF's text: the map's drawn lettering was read by OCR")
+        except Exception:
+            pass
     places = place_observations(R, ir.title_lines, hints)
     anchors = geo_anchors(R, ir)
     for _, wpt in anchors:
@@ -450,7 +459,12 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     log.append(f"street labels read: {len(ir.map_texts)}; matched to gazetteer: {len(obs)}; place names / postcodes: "
                f"{sorted(set(p['name'] for p in places))}")
     progress("Finding the area from street names")
+    prior = getattr(ir, "prior_xy", None)               # (x, y, radius): where the adjoining sheets say this one is
+    if prior is not None:
+        places.append(dict(name="adjoining sheets", score=100.0, x=float(prior[0]), y=float(prior[1]), kind="geo", weight=4.0))
     cands = coarse_candidates(R, obs, places)
+    if prior is not None:
+        cands = [c for c in cands if math.hypot(c[0] - prior[0], c[1] - prior[1]) < prior[2] + 700]
     if not cands:
         return dict(status="failed", reason="no street or place names matched", log=log, obs=obs)
     scales = scale_candidates(ir, R.region)
@@ -567,6 +581,12 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     fit = max(best["inl"], cov)
     log.append(f"fit: {best['inl']:.0%} of the drawing's linework and {cov:.0%} of the reference roads inside the sheet agree")
     status = "located" if (fit >= 0.35 and best["hyp"]["nlab"] >= 2 and lc_ok) else "uncertain"
+    if prior is not None:
+        fw = np.mean(ir.frame_w, 0) if ir.frame_w is not None else ir.base_pts.mean(0)
+        dp = float(np.hypot(*(apply(best["H"], [fw])[0] - np.array(prior[:2]))))
+        log.append(f"adjoining sheets put this one {dp:.0f} m from where it was placed")
+        if dp > prior[2]:
+            status = "uncertain"
     ac = label_consistency(R, obs, best["H"], directional=True)
     if len(obs) >= 2 and ac < 0.5:
         status = "uncertain"

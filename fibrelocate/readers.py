@@ -58,6 +58,7 @@ class SheetIR:
     notes: list = field(default_factory=list)
     timings: dict = field(default_factory=dict)
     image: np.ndarray | None = None
+    ocr_map: object = None                           # callable: read the map's drawn lettering by OCR (PDFs)
     non_plan: str = ""                               # the sheet's own title, when it says notes / details / legend
     callouts: list = field(default_factory=list)     # handhole callout tables: dict(bbox px, fields)
     px_mm: float = 0.0
@@ -126,7 +127,7 @@ def _title_info(panel_texts):
 # ---------------------------------------------------------------------------
 # OCR for rasters
 # ---------------------------------------------------------------------------
-NON_PLAN_TITLE = re.compile(r"\b(GENERAL NOTES|CONSTRUCTION NOTES|TYPICAL .*DETAILS?|DETAILS?\s*$|DETAILS?:|SYMBOLOGY|"
+NON_PLAN_TITLE = re.compile(r"\b(GENERAL NOTES|TYPICAL .*DETAILS?|DETAILS?\s*$|DETAILS?:|SYMBOLOGY|"
                             r"LEGEND\s*$|TRAFFIC CONTROL|LANE CLOSURE|COVER SHEET|SHEET INDEX|BILL OF MATERIALS|"
                             r"SPECIFICATIONS|EROSION CONTROL|PLACEMENT GUIDELINES)\b", re.I)
 LAT_RE = re.compile(r"\bLAT(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,2}\.\d{4,})", re.I)
@@ -583,24 +584,13 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
         panel_texts = ocr_panel(img, panel, px_mm)
         gray = cv2.cvtColor(img_wb, cv2.COLOR_RGB2GRAY)
         map_texts = spot_text(gray, fmask, px_mm)
-    if have_text_layer:
-        # CAD plots often draw street names as line-font strokes that never reach the PDF text layer: when the map
-        # has almost no wordy text of its own, read it by OCR as a scan would be
-        wordy = sum(1 for t in map_texts if not _inside(panel, t.cx, t.cy) and sum(c.isalpha() for c in t.text) >= 5
-                    and ":" not in t.text)
-        if wordy < 4:
-            try:
-                gray = cv2.cvtColor(img_wb, cv2.COLOR_RGB2GRAY)
-                ocr = spot_text(gray, fmask, px_mm, exclude_mask=_text_rect_mask(img.shape, map_texts, pad=0.4 * px_mm))
-                map_texts = map_texts + ocr
-                ocr_added = len(ocr)
-            except Exception:
-                ocr_added = 0
     timings["text"] = time.time() - t0
     t0 = time.time()
     title_lines, scale, schem = _title_info(panel_texts)
     if scale is None:                      # title panel not found or scale written elsewhere: look over the whole sheet
         _, scale, _ = _title_info(texts_all if have_text_layer else map_texts + panel_texts)
+    if schem and scale is not None and "SCHEMATIC" not in " ".join(title_lines).upper():
+        schem = False                      # "NTS" in one title-block field, a real scale in another: a scaled plan
     legend = vision.parse_legend(img_wb, panel, panel_texts, px_mm)
     from_set = False
     if not [e for e in legend if e.type] and legend_fallback is not None:
@@ -677,6 +667,25 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
                  title_lines=title_lines, legend=legend, symbols=syms, routes=rts, base_pts=base_w, frame_w=frame_w,
                  unit_m=1.0 / px_mm / 1000.0, scale_hint=scale, is_schematic=schem, gray=gray_mode, timings=timings,
                  image=img_show)
+    if have_text_layer:
+        # CAD plots often draw street names as line-font strokes that never reach the PDF text layer. If the text
+        # layer yields too few street names, the locator calls this to read the map by OCR, as a scan would be.
+        def _ocr_map(ir=ir, img_wb=img_wb, fmask=fmask, px_mm=px_mm):
+            ir.ocr_map = None
+            gray = cv2.cvtColor(img_wb, cv2.COLOR_RGB2GRAY)
+            em = np.zeros(img_wb.shape[:2], np.uint8)
+            pad = int(0.4 * px_mm)
+            for t in ir.map_texts:
+                cv2.rectangle(em, (int(t.x0) - pad, int(t.y0) - pad), (int(t.x1) + pad, int(t.y1) + pad), 1, -1)
+            new = spot_text(gray, fmask, px_mm, exclude_mask=em)
+            for t in new:
+                t.cy_img = t.cy
+                t.u, t.v = t.cx, t.cy
+                t.cx, t.cy = t.cx, -t.cy
+            ir.map_texts = ir.map_texts + new
+            ir.notes.append("Street names on this sheet are drawn, not typed: read by OCR.")
+            return len(new)
+        ir.ocr_map = _ocr_map
     ir.geo_points = geo_points(map_texts + panel_texts)
     # a sheet whose own title says it is notes, details, a legend or traffic control is not a plan to place
     if have_text_layer:
