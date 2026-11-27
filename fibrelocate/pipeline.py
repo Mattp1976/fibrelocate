@@ -22,7 +22,7 @@ from scipy.spatial import cKDTree
 from .readers import read_any, pdf_page_count
 from .refmap import RefMap
 from .geom import apply, fit_similarity, fit_homography, decompose_similarity
-from . import locate, schematic
+from . import locate, schematic, network
 from .regions import transformer
 ID_RE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$")
 
@@ -67,6 +67,20 @@ def assemble(ir, geo, result):
         result["notes"].append("Pose did not pass the self-check (street labels do not sit on their streets). "
                                "Coordinates are unverified and need human review.")
     routes = [dict(type=r["type"], coords=apply(H, r["coords"]).round(2).tolist()) for r in ir.routes]
+    if result.get("region") == "us":                 # export in the State Plane zone the drawing actually sits in
+        from .regions import state_plane_for
+        ctr = np.median(Xw, 0) if len(Xw) else apply(H, [np.mean(ir.frame_w, 0) if ir.frame_w is not None else
+                                                          ir.base_pts.mean(0)])[0]
+        lon, lat = transformer(result.get("crs", "EPSG:4326"), "EPSG:4326").transform(*ctr)
+        sp = state_plane_for(lon, lat)
+        if sp:
+            result.update(export_crs=sp[0], export_name=sp[1], export_units=sp[2],
+                          coord_cols=["easting_ft", "northing_ft"])
+    try:
+        spans, boq, net = network.build(ir, H, elems, result.get("region", "gb"))
+    except Exception as ex:                        # never lose the located kit over the network step
+        spans, boq, net = [], None, dict(error=f"{type(ex).__name__}: {ex}")
+    result.update(spans=spans, boq=boq, network=net)
     Hd = H @ np.linalg.inv(ir.A_w2dcs)
     s_, psi, _ = decompose_similarity(geo.get("H_sim", H))
     result.update(status=geo["status"], elements=elems, routes=routes, H_dcs_to_world=(Hd / Hd[2, 2]).tolist(),
@@ -108,10 +122,34 @@ def run_sheet(ir, R, hints=None, progress=None):
         else:
             progress("Scoring confidence")
             assemble(ir, geo, result)
+    if R.region == "us":
+        hint = mentioned_state(ir.title_lines + [h for h in (hints or [])])
+        here = R.meta.get("state")
+        if hint and here and hint != here and result.get("status") != "located":
+            from .regions import US_STATES
+            result["state_hint"] = hint
+            result["notes"].append(f"The title block points to {US_STATES[hint][1]}, but this drawing was matched against "
+                                   f"{US_STATES[here][1]}. Re-run it with {US_STATES[hint][1]} selected.")
     result["log"] = log
     result["timings_s"] = dict(locate=round(time.time() - t0, 2), **{k: round(v, 2) for k, v in ir.timings.items()})
     result["legend_learned"] = [dict(label=e.label, kind=e.kind, type=e.type, dashed=e.dashed) for e in ir.legend]
     return result
+
+
+def mentioned_state(lines):
+    """A US state named in the title block: 'Dover, DE 19901', 'STATE OF COLORADO', 'Denver, Colorado'."""
+    from .regions import US_STATES
+    names = {v[1].upper(): k for k, v in US_STATES.items()}
+    votes = {}
+    for ln in lines:
+        u = " " + re.sub(r"[^A-Z0-9 ]", " ", str(ln).upper()) + " "
+        for m in re.finditer(r"\b([A-Z]{2})\s+(\d{5})\b", u):
+            if m.group(1) in US_STATES:
+                votes[m.group(1)] = votes.get(m.group(1), 0) + 2
+        for nm, code in names.items():
+            if f" {nm} " in u:
+                votes[code] = votes.get(code, 0) + 1
+    return max(votes, key=votes.get) if votes else None
 
 
 def solve_manual(R, ir, pairs, log=None):
@@ -176,11 +214,22 @@ def to_geojson(result):
         props = {k: v for k, v in e.items() if k not in ("x", "y")}
         props.update({cols[0]: round(ex, 2), cols[1]: round(ey, 2), "fid": i})
         feats.append(dict(type="Feature", geometry=dict(type="Point", coordinates=[round(lon, 7), round(lat, 7)]), properties=props))
-    for j, r in enumerate(result.get("routes", [])):
-        c = np.asarray(r["coords"])
-        lon, lat = to_ll.transform(c[:, 0], c[:, 1])
-        feats.append(dict(type="Feature", geometry=dict(type="LineString", coordinates=np.c_[lon, lat].round(7).tolist()),
-                          properties=dict(type=r["type"], fid=len(feats))))
+    us = result.get("region") == "us"
+    if result.get("spans"):                       # connected spans with their quantities
+        for sp in result["spans"]:
+            c = np.asarray(sp["coords"])
+            lon, lat = to_ll.transform(c[:, 0], c[:, 1])
+            props = {k: v for k, v in sp.items() if k not in ("coords", "a", "b")}
+            props["length_ft"] = round(sp["length_m"] / 0.3048, 1) if us else None
+            props["fid"] = len(feats)
+            feats.append(dict(type="Feature", geometry=dict(type="LineString", coordinates=np.c_[lon, lat].round(7).tolist()),
+                              properties=props))
+    else:
+        for j, r in enumerate(result.get("routes", [])):
+            c = np.asarray(r["coords"])
+            lon, lat = to_ll.transform(c[:, 0], c[:, 1])
+            feats.append(dict(type="Feature", geometry=dict(type="LineString", coordinates=np.c_[lon, lat].round(7).tolist()),
+                              properties=dict(type=r["type"], fid=len(feats))))
     return dict(type="FeatureCollection", features=feats,
                 properties=dict(source=result.get("input"), page=result.get("page"), status=result["status"],
                                 region=result.get("region", "gb"), crs=crs, export_crs=xcrs,

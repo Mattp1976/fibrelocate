@@ -38,7 +38,7 @@ from fibrelocate import __version__  # noqa: E402
 from fibrelocate import export as EX  # noqa: E402
 from fibrelocate.geom import apply  # noqa: E402
 from fibrelocate.pipeline import run_sheet, solve_manual, assemble, to_geojson, sheets, region_info  # noqa: E402
-from fibrelocate.regions import PROFILES, TYPE_NAMES  # noqa: E402
+from fibrelocate.regions import PROFILES, TYPE_NAMES, US_STATES  # noqa: E402
 from fibrelocate.readers import read_any  # noqa: E402
 
 DATA = os.path.abspath(os.environ.get("FL_DATA", os.path.join(ROOT, "data")))
@@ -50,18 +50,32 @@ def _build_gb(raw, out, log):
     build_all(raw, out, log)
 
 
-def _build_us_nj(raw, out, log):
-    from fibrelocate.build_us import build_state
-    build_state("NJ", raw, out, log)
+def _build_us(state):
+    def b(raw, out, log):
+        from fibrelocate.build_us import build_state
+        build_state(state, raw, out, log)
+    return b
 
 
-# region key -> reference store; the UI shows one tab per region
-REGIONS = {
-    "gb": dict(label="UK", coverage="Great Britain", ref=os.path.join(DATA, "ref_gb"), raw=os.path.join(DATA, "raw"),
-               build=_build_gb, source="Ordnance Survey open data"),
-    "us": dict(label="US", coverage="New Jersey", ref=os.path.join(DATA, "ref_us_nj"), raw=os.path.join(DATA, "raw_us"),
-               build=_build_us_nj, source="US Census TIGER/Line"),
-}
+# The UI shows one tab per region. The UK is one national store; the US is one store per state, built the
+# first time a drawing from that state arrives (New Jersey is built at start-up).
+REGIONS = {"gb": dict(label="UK", coverage="Great Britain", source="Ordnance Survey open data"),
+           "us": dict(label="US", coverage="United States", source="US Census TIGER/Line")}
+DEFAULT_STATE = "NJ"
+MAX_US_LOADED = int(os.environ.get("FL_MAX_STATES_LOADED", "4"))
+
+
+def store_key(region, state=None):
+    return "gb" if region == "gb" else f"us:{(state or DEFAULT_STATE).upper()}"
+
+
+def store_cfg(key):
+    if key == "gb":
+        return dict(label="UK", coverage="Great Britain", ref=os.path.join(DATA, "ref_gb"), raw=os.path.join(DATA, "raw"),
+                    build=_build_gb, source="Ordnance Survey open data")
+    st = key.split(":")[1]
+    return dict(label="US", coverage=US_STATES[st][1], ref=os.path.join(DATA, f"ref_us_{st.lower()}"),
+                raw=os.path.join(DATA, "raw_us", st), build=_build_us(st), source="US Census TIGER/Line")
 PASSWORD = os.environ.get("APP_PASSWORD") or None
 # Fail closed when hosted: network records are sensitive infrastructure data, so a hosted
 # instance without a password serves nothing but the health check.
@@ -73,7 +87,8 @@ ALLOWED = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dxf"}
 os.makedirs(JOBS, exist_ok=True)
 
 app = FastAPI(title="FibreLocate", version=__version__)
-STATE = dict(R={}, ready={k: False for k in REGIONS}, errors={}, boot=[], error=None, started=time.time())
+STATE = dict(R={}, ready={}, building=set(), errors={}, boot=[], error=None, started=time.time())
+BUILD_LOCK = threading.Lock()
 Q: "queue.Queue[tuple]" = queue.Queue()
 LOCK = threading.Lock()
 
@@ -204,30 +219,77 @@ def _boot_log(m):
     print(m, flush=True)
 
 
+def _built(key):
+    return os.path.exists(os.path.join(store_cfg(key)["ref"], "READY"))
+
+
 def _load(key):
     from fibrelocate.refmap import RefMap
-    cfg = REGIONS[key]
+    cfg = store_cfg(key)
     _boot_log(f"Loading the {cfg['coverage']} reference map")
-    STATE["R"][key] = RefMap(cfg["ref"], log=_boot_log)
-    STATE["ready"][key] = True
-    _boot_log(f"{cfg['label']} ready")
+    R = RefMap(cfg["ref"], log=_boot_log)
+    with LOCK:
+        STATE["R"][key] = R
+        STATE["ready"][key] = True
+        us = [k for k in STATE["R"] if k.startswith("us:")]
+        while len(us) > MAX_US_LOADED:                 # keep memory bounded: drop the state used longest ago
+            old = us.pop(0)
+            if old != key:
+                STATE["R"].pop(old, None)
+                STATE["ready"][old] = False
+    _boot_log(f"{cfg['coverage']} ready")
+    return R
+
+
+def _build(key):
+    cfg = store_cfg(key)
+    try:
+        _boot_log(f"{cfg['coverage']} reference map not found: downloading {cfg['source']} (one-off)")
+        cfg["build"](cfg["raw"], cfg["ref"], _boot_log)
+        shutil.rmtree(cfg["raw"], ignore_errors=True)        # raw downloads no longer needed
+        _load(key)
+    except Exception as ex:
+        traceback.print_exc()
+        STATE["errors"][key] = f"{type(ex).__name__}: {ex}"
+        _boot_log(f"{cfg['coverage']} map failed: " + STATE["errors"][key])
+    finally:
+        STATE["building"].discard(key)
+
+
+def ensure_store(key):
+    """The loaded reference map for a store key, loading it if built; otherwise start building it and return None."""
+    R = STATE["R"].get(key)
+    if R is not None:
+        with LOCK:                                     # mark as recently used
+            STATE["R"][key] = STATE["R"].pop(key)
+        return R
+    if key in STATE["errors"]:
+        return None
+    if _built(key):
+        with BUILD_LOCK:
+            if STATE["R"].get(key) is None:
+                return _load(key)
+            return STATE["R"][key]
+    with BUILD_LOCK:
+        if key not in STATE["building"]:
+            STATE["building"].add(key)
+            threading.Thread(target=_build, args=(key,), daemon=True).start()
+    return None
 
 
 def bootstrap():
-    """Load the stores that exist first, so one region is usable while another is still being built."""
-    have = [k for k, c in REGIONS.items() if os.path.exists(os.path.join(c["ref"], "READY"))]
-    for key in have + [k for k in REGIONS if k not in have]:
-        cfg = REGIONS[key]
-        try:
-            if key not in have:
-                _boot_log(f"{cfg['coverage']} reference map not found: downloading {cfg['source']} (one-off)")
-                cfg["build"](cfg["raw"], cfg["ref"], _boot_log)
-                shutil.rmtree(cfg["raw"], ignore_errors=True)    # raw downloads no longer needed
-            _load(key)
-        except Exception as ex:
-            traceback.print_exc()
-            STATE["errors"][key] = f"{type(ex).__name__}: {ex}"
-            _boot_log(f"{cfg['label']} startup failed: " + STATE["errors"][key])
+    """UK and New Jersey at start-up (whichever exists loads first); other states on demand."""
+    keys = ["gb", store_key("us", DEFAULT_STATE)]
+    for key in sorted(keys, key=lambda k: not _built(k)):
+        if _built(key):
+            try:
+                _load(key)
+            except Exception as ex:
+                traceback.print_exc()
+                STATE["errors"][key] = f"{type(ex).__name__}: {ex}"
+        else:
+            STATE["building"].add(key)
+            _build(key)
     if not any(STATE["ready"].values()):
         STATE["error"] = "; ".join(STATE["errors"].values()) or "no reference map"
 
@@ -309,7 +371,7 @@ def finish(jid, ir, result, R):
 def process(jid, kind, payload):
     d = os.path.join(JOBS, jid)
     meta = read_json(os.path.join(d, "meta.json"), {})
-    R = STATE["R"][meta.get("region", "gb")]
+    R = ensure_store(store_key(meta.get("region", "gb"), meta.get("state")))
     t0 = time.time()
     try:
         if kind == "new":
@@ -351,12 +413,16 @@ def process(jid, kind, payload):
 def worker():
     while True:
         jid, kind, payload = Q.get()
-        reg = read_json(os.path.join(JOBS, jid, "meta.json"), {}).get("region", "gb")
-        if not STATE["ready"].get(reg):
+        m = read_json(os.path.join(JOBS, jid, "meta.json"), {})
+        key = store_key(m.get("region", "gb"), m.get("state"))
+        if ensure_store(key) is None:
             Q.task_done()
-            if reg in STATE["errors"]:
-                update_meta(jid, status="error", step="error", error="Reference map unavailable: " + STATE["errors"][reg])
-            else:                              # that region's map is still being built: other jobs go first
+            if key in STATE["errors"]:
+                update_meta(jid, status="error", step="error", error="Reference map unavailable: " + STATE["errors"][key])
+            else:                              # that map is still being built: other jobs go first
+                cov = store_cfg(key)["coverage"]
+                if m.get("step") != f"Preparing the {cov} map (one-off, a few minutes)":
+                    update_meta(jid, step=f"Preparing the {cov} map (one-off, a few minutes)")
                 time.sleep(2)
                 Q.put((jid, kind, payload))
             continue
@@ -386,12 +452,22 @@ def _ref_info(key):
     return None if R is None else dict(streets=int(len(R.streets)), places=int(len(R.places)), postcodes=int(len(R._pc_keys)))
 
 
+def _state_info(st):
+    key = store_key("us", st)
+    fips, name, lat, lng, zoom = US_STATES[st]
+    return dict(code=st, name=name, loaded=STATE["R"].get(key) is not None, built=_built(key),
+                building=key in STATE["building"], error=STATE["errors"].get(key), reference=_ref_info(key),
+                view=dict(lat=lat, lng=lng, zoom=zoom))
+
+
 @app.get("/api/health")
 def health():
-    return dict(ready=any(STATE["ready"].values()), regions={k: dict(ready=STATE["ready"][k], error=STATE["errors"].get(k),
-                                                                      reference=_ref_info(k)) for k in REGIONS},
-                error=STATE["error"], version=__version__, queued=Q.qsize(), boot=STATE["boot"][-8:],
-                password=bool(PASSWORD), locked=LOCKED)
+    us = {st: _state_info(st) for st in US_STATES}
+    regions = {"gb": dict(ready=bool(STATE["ready"].get("gb")), error=STATE["errors"].get("gb"), reference=_ref_info("gb")),
+               "us": dict(ready=any(v["built"] for v in us.values()), states={k: v for k, v in us.items()
+                                                                             if v["built"] or v["building"] or v["error"]})}
+    return dict(ready=any(STATE["ready"].values()), regions=regions, error=STATE["error"], version=__version__,
+                queued=Q.qsize(), boot=STATE["boot"][-8:], password=bool(PASSWORD), locked=LOCKED)
 
 
 @app.get("/api/regions")
@@ -399,20 +475,29 @@ def regions():
     out = []
     for k, c in REGIONS.items():
         p = PROFILES[k]
-        R = STATE["R"].get(k)
-        if R is not None:
-            p = R.prof
-        out.append(dict(key=k, label=c["label"], coverage=c["coverage"], source=c["source"], ready=STATE["ready"][k],
-                        error=STATE["errors"].get(k), reference=_ref_info(k), view=p["view"], hint_example=p["hint_example"],
-                        postcode_name=p["postcode_name"], export_name=p["export_name"], export_units=p["export_units"],
-                        attribution=p["attribution"], type_names=TYPE_NAMES[k]))
+        d = dict(key=k, label=c["label"], coverage=c["coverage"], source=c["source"], view=p["view"],
+                 hint_example=p["hint_example"], postcode_name=p["postcode_name"], export_units=p["export_units"],
+                 attribution=p["attribution"], type_names=TYPE_NAMES[k])
+        if k == "gb":
+            d.update(ready=bool(STATE["ready"].get("gb")), error=STATE["errors"].get("gb"), reference=_ref_info("gb"),
+                     export_name=p["export_name"])
+        else:
+            d.update(states=[_state_info(st) for st in sorted(US_STATES, key=lambda s: US_STATES[s][1])],
+                     default_state=DEFAULT_STATE, export_name="State Plane (US ft) for the drawing's zone")
+        out.append(d)
     return out
 
 
 @app.post("/api/jobs")
-async def create_jobs(files: list[UploadFile] = File(...), hint: str = Form(""), region: str = Form("gb")):
+async def create_jobs(files: list[UploadFile] = File(...), hint: str = Form(""), region: str = Form("gb"),
+                      state: str = Form(DEFAULT_STATE)):
     if region not in REGIONS:
         raise HTTPException(400, "region must be one of " + ", ".join(REGIONS))
+    state = (state or DEFAULT_STATE).upper()
+    if region == "us" and state not in US_STATES:
+        raise HTTPException(400, "unknown US state: " + state)
+    if region == "us":
+        ensure_store(store_key("us", state))           # starts the one-off build now, while the upload is queued
     created = []
     hints = [h.strip() for h in hint.split(";") if h.strip()]
     batch = uuid.uuid4().hex[:8]
@@ -439,7 +524,8 @@ async def create_jobs(files: list[UploadFile] = File(...), hint: str = Form(""),
             os.makedirs(d)
             shutil.copy(src, os.path.join(d, "input" + ext))
             meta = dict(id=jid, file=uf.filename, page=pg, n_pages=len(pages), stored="input" + ext, created=time.time(),
-                        status="queued", step="Waiting", hints=hints, batch=batch, region=region)
+                        status="queued", step="Waiting", hints=hints, batch=batch, region=region,
+                        state=state if region == "us" else None)
             write_json(os.path.join(d, "meta.json"), meta)
             Q.put((jid, "new", {}))
             created.append(meta)
@@ -502,6 +588,12 @@ async def rerun(jid: str, request: Request):
     jdir(jid)
     body = await request.json()
     hints = [h.strip() for h in str(body.get("hint", "")).split(";") if h.strip()]
+    st = str(body.get("state") or "").upper()
+    if st:
+        if st not in US_STATES:
+            raise HTTPException(400, "unknown US state: " + st)
+        update_meta(jid, state=st)
+        ensure_store(store_key("us", st))
     update_meta(jid, status="queued", step="Waiting", hints=hints)
     Q.put((jid, "rerun", dict(hints=hints)))
     return dict(ok=True)
@@ -536,7 +628,7 @@ def _respond(data, mime, filename):
 
 
 @app.get("/api/jobs/{jid}/export/{fmt}")
-def export_job(jid: str, fmt: str):
+def export_job(jid: str, fmt: str, schema: str = "fibrelocate"):
     d = jdir(jid)
     meta = read_json(os.path.join(d, "meta.json"), {})
     fc = read_json(os.path.join(d, "features.json"))
@@ -555,6 +647,15 @@ def export_job(jid: str, fmt: str):
         b, mime, ext = EX.to_shp_zip(fc, stem)
     elif fmt == "dxf":
         b, mime, ext = EX.to_dxf(fc)
+    elif fmt == "spans":
+        b, mime, ext = EX.to_spans_csv(fc, EX.load_schema(schema))
+        return _respond(b, mime, f"{stem}_spans.csv")
+    elif fmt == "boq":
+        b, mime, ext = EX.to_boq_csv(fc)
+        return _respond(b, mime, f"{stem}_bill_of_quantities.csv")
+    elif fmt == "package":
+        b, mime, ext = EX.to_package(fc, stem, schema)
+        return _respond(b, mime, f"{stem}_construction_package.zip")
     elif fmt == "image":
         res = read_json(os.path.join(d, "result.json"), {})
         if not res.get("H_w_to_world"):
@@ -568,7 +669,7 @@ def export_job(jid: str, fmt: str):
                                            export_name=res.get("export_name") or "British National Grid")
         return _respond(b, mime, f"{stem}_georeferenced.zip")
     else:
-        raise HTTPException(400, "format must be geojson, gpkg, kml, csv, shp, dxf or image")
+        raise HTTPException(400, "format must be geojson, gpkg, kml, csv, shp, dxf, image, spans, boq or package")
     return _respond(b, mime, f"{stem}.{ext}")
 
 

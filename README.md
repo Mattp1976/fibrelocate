@@ -5,13 +5,20 @@ FibreLocate takes a fibre network design drawing that carries no GIS data. It wo
 - **Inputs:** vector PDF (including multi-page design packs), scanned JPG/PNG/TIF, CAD DXF (local site grids), and schematics.
 - **Coverage, switchable in the app (UK / US):**
   - **UK:** all of Great Britain, using OS Open Roads, OS Open Names and OS VectorMap District (open data, Open Government Licence).
-  - **US:** New Jersey, using Census TIGER/Line 2024 roads, feature names, places and ZIP codes (public domain). Other states use the same builder: add them to `STATES` in `fibrelocate/build_us.py`.
+  - **US:** any state, using Census TIGER/Line 2024 roads, feature names, places and ZIP codes (public domain).
+    - Pick the state in the app. Its map is built the first time a drawing from it arrives: Delaware took 15 s, New Jersey 35 s; large states take a few minutes.
+    - New Jersey is built at start-up.
 - **US drawing conventions:**
   - engineering scales in feet (`1" = 100'`)
   - CAD in feet
   - USPS street abbreviations and numbered routes ("RT 24", "NJ-24", "CR 513", "US 202", "Route 202")
   - US kit names: handhole, vault, FDH, MST, pedestal, aerial strand, directional bore
-  - exports in NJ State Plane, US survey feet (EPSG:3424)
+  - exports in the State Plane zone the drawing sits in (US feet), found from its location
+- **Network and quantities:**
+  - spans from kit to kit, with from/to IDs and measured lengths
+  - the lengths, fibre counts and duct written on the drawing, attached to the right span and carried along each cable run
+  - written vs measured length checks, open ends, and a bill of quantities
+- **Construction package:** one ZIP with kit and spans (GeoPackage and CSV), the bill of quantities, a data dictionary and a field-mapping file. A customer's import schema is a new mapping file in `fibrelocate/schemas/`; the code doesn't change.
 - **No model APIs:** nothing calls an AI model API, and drawings stay on the server that runs the app.
 
 ## The app
@@ -108,7 +115,11 @@ python -m fibrelocate.pipeline drawing.pdf --hint "Rugby" --out out/
 3. **Lock to the roads**
    - Robust ICP fits the drawing's kerb lines and buildings to the reference, with a projective fit for scans.
    - Self-check: the street labels must sit on their streets, or the result is reported as uncertain and every item is marked unverified.
-4. **Schematics** (`schematic.py`): nodes are placed from their labels ("Jct A / B", "o/s 23 Street") and flagged as inferred.
+4. **Network and quantities** (`network.py`)
+   - Routes are split at the kit they pass through. Underground runs pass through handholes and aerial runs through poles; ambiguous kit counts only when the line runs right through it.
+   - Pieces broken by labels or dashes are rejoined, and open ends heading for a nearby box are completed.
+   - Quantity text ("262' 144F 2-1.25\" HDPE", "86m 48F 1x50mm duct") is attached to the nearest span running the same way. Fibre counts and duct are carried along a run through boxes where exactly two same-kind spans meet.
+5. **Schematics** (`schematic.py`): nodes are placed from their labels ("Jct A / B", "o/s 23 Street") and flagged as inferred.
 
 ## Tests
 
@@ -123,10 +134,16 @@ python -m fibrelocate.pipeline drawing.pdf --hint "Rugby" --out out/
 Score them with `FL_REF=data/ref_us_nj FL_TESTSET=testset_us python bench/run_benchmark.py`. Latest US results:
 
 - **Located:** 8 of 8.
-- **Whole-sheet error:** median about 1.0 m. Range 0.3–1.6 m, except a sparse Princeton sheet of near-parallel streets at 3.6 m.
-- **Kit:** 156 of 157 items found, with no false detections.
-- **Item accuracy:** median position error 1.1 m; 80% of items within 3 m. Most of the rest are on the Princeton sheet and the 1" = 200' high-level design.
-- **Time:** mean 17 s per sheet, slowest 28 s.
+- **Whole-sheet error:** median about 0.7 m. Range 0.4–1.6 m, except two sparse sheets at about 4 m: a Princeton sheet of near-parallel streets, and a 1" = 200' high-level design with only five street labels.
+- **Kit:** 157 of 157 items found, with no false detections.
+- **Item accuracy:** median position error 1.1 m; 71% of items within 3 m. Most of the rest are on the two sparse sheets.
+- **Time:** mean 20 s per sheet, slowest 35 s.
+- **Quantities** (US set, vector PDF and CAD sheets):
+  - written lengths read and attached to the right span: 64 of 64
+  - fibre counts: 68 of 69
+  - duct sizes: 28 of 28
+  - spans completed kit to kit: 82%; the rest are flagged as open ends for review
+- **Other states:** Delaware drawings (Dover, Newark) were located to 0.6–0.7 m, with exports in Delaware State Plane.
 
 Latest results, with the national reference:
 
@@ -142,7 +159,8 @@ Latest results, with the national reference:
 ## Honest limits
 
 - The test drawings are synthetic. Their base mapping derives from the same OS or TIGER data as the reference, so real drawings will fit less tightly: on OS MasterMap, or on US county parcel and planimetric base maps. Expect 1–3 m. TIGER centrelines are themselves only good to a few metres in places.
-- US coverage is New Jersey only so far. The US reference has roads but no building outlines.
+- The US reference has roads but no building outlines.
+- Quantities on scanned drawings: the small span text is rarely read by OCR yet, so scans get measured lengths but few written ones.
 - US schematics are placed at junctions only; TIGER address ranges are not used yet.
 - The pipeline needs readable street names, or a reviewer's 2–4 clicks. Matching on road shape alone is not built yet.
 - Kit detection needs a legend on the sheet, or block names in CAD.

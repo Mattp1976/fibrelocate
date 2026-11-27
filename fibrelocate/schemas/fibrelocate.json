@@ -1,0 +1,15 @@
+{
+  "name": "FibreLocate standard",
+  "note": "Field mapping for the construction package. Copy this file, rename the output fields to match a customer's import schema (layer and field names), and pass its name as ?schema=<name> on the package export.",
+  "layers": {
+    "kit": {"name": "kit", "fields": {
+      "fid": "kit_fid", "id": "kit_id", "type": "kit_type", "type_name": "kit_type_name", "band": "confidence_band",
+      "confidence": "confidence", "verified": "verified", "moved": "moved_by_reviewer", "longitude": "longitude",
+      "latitude": "latitude", "x": "grid_x", "y": "grid_y"}},
+    "spans": {"name": "spans", "fields": {
+      "sid": "span_id", "type": "placement", "type_name": "placement_name", "from_id": "from_kit_id", "to_id": "to_kit_id",
+      "from_type": "from_kit_type", "to_type": "to_kit_type", "length": "measured_length", "written": "written_length",
+      "written_value": "written_length_value", "fibres": "fibre_count", "fibres_source": "fibre_count_source", "duct": "duct",
+      "duct_source": "duct_source", "checks": "checks"}}
+  }
+}

@@ -31,6 +31,7 @@ header h1{font-size:22px;margin:0;font-weight:700;letter-spacing:-.01em}
 .regbtn[aria-pressed=true]{background:var(--acc);color:#fff}
 .regbtn:focus-visible{outline:3px solid #f59e0b;outline-offset:-3px}
 .so{color:#c9cdd2;font-size:14px;text-decoration:underline;text-underline-offset:3px}
+.stsel{height:34px;border-radius:7px;border:1px solid #4b5157;background:#22262a;color:#fff;padding:0 8px;max-width:210px}
 .so:hover{color:#fff}
 .health b{color:#fff;font-weight:600}
 .grow{flex:1}
@@ -91,6 +92,11 @@ table.kit tr{cursor:pointer}
 table.kit tr:hover{background:#fafaf8}
 table.kit tr.on{background:var(--sel)}
 .filters{display:flex;gap:10px;flex-wrap:wrap;font-size:13px;margin-bottom:6px}
+table.qty{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:4px}
+table.qty td{padding:4px 4px;border-bottom:1px solid var(--rule)}
+table.qty td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+table.qty tr.h td{color:var(--muted);font-weight:600;font-size:12.5px;padding-top:10px}
+.flag{color:var(--bad);font-weight:600}
 .filters label{display:flex;align-items:center;gap:4px;white-space:nowrap}
 .exp{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
 .note{font-size:13px;color:var(--muted)}
@@ -114,7 +120,8 @@ pre.log{white-space:pre-wrap;font-size:12px;background:var(--field);padding:8px;
 <body>
 <header>
 <h1>FibreLocate</h1>
-<div class="reg" role="group" aria-label="Map region"><button class="regbtn" data-r="gb" type="button" aria-pressed="true" title="United Kingdom: Ordnance Survey map">UK</button><button class="regbtn" data-r="us" type="button" aria-pressed="false" title="United States: Census street map (New Jersey)">US</button></div>
+<div class="reg" role="group" aria-label="Map region"><button class="regbtn" data-r="gb" type="button" aria-pressed="true" title="United Kingdom: Ordnance Survey map">UK</button><button class="regbtn" data-r="us" type="button" aria-pressed="false" title="United States: Census street map, one state at a time">US</button></div>
+<select class="stsel" id="state" aria-label="US state" hidden></select>
 <span class="health" id="health">Connecting…</span>
 <span class="grow"></span>
 <div class="upl">
@@ -153,6 +160,8 @@ pre.log{white-space:pre-wrap;font-size:12px;background:var(--field);padding:8px;
 const COL={CAB:'#7b2cbf',CH:'#d62828',POLE:'#1d4ed8',SC:'#c026d3',DP:'#15803d'};
 let NAME={CAB:'Cabinet',CH:'Chamber',POLE:'Pole',SC:'Splice closure',DP:'Distribution point',UG:'Underground route',OH:'Overhead route'};
 let REG={},allJobs=[],region=(()=>{try{return localStorage.getItem('fl_region')||'gb'}catch(e){return 'gb'}})();
+let state=(()=>{try{return localStorage.getItem('fl_state')||'NJ'}catch(e){return 'NJ'}})();
+const ST=()=>((REG.us&&REG.us.states)||[]).find(x=>x.code===state)||{code:state,name:state};
 const US=()=>region==='us';
 const BANDCOL={High:'#0f766e',Medium:'#b45309',Low:'#9ca3af',Unverified:'#b42318',Added:'#14161a'};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -172,11 +181,16 @@ const markers=new Map();
 let healthT=null;
 async function health(){
  clearTimeout(healthT);
- try{const h=await (await fetch('/api/health')).json();const r=(h.regions||{})[region]||{};const g=REG[region]||{};
+ try{const h=await (await fetch('/api/health')).json();const g=REG[region]||{};
+  let r=(h.regions||{})[region]||{};
+  if(US()){const s=((h.regions.us||{}).states||{})[state]||{};const nm=ST().name;g.coverage=nm;
+   r={ready:!!(s.built||s.loaded),error:s.error,reference:s.reference,building:s.building};
+   if(r.ready&&!r.reference){$('health').innerHTML='<b>Ready</b> · '+esc(nm)+' map built (loads with the first drawing)'+(h.queued?' · '+h.queued+' queued':'');$('upbtn').disabled=false;$('signout').hidden=!h.password;return}
+   if(!r.ready&&!r.building&&!r.error){$('health').innerHTML='<b>'+esc(nm)+'</b> map builds with the first drawing you upload (one-off, a few minutes)';$('upbtn').disabled=false;$('signout').hidden=!h.password;return}}
   $('signout').hidden=!h.password;
   if(r.ready){$('health').innerHTML='<b>Ready</b> · '+esc(g.coverage||'')+' map: '+r.reference.streets.toLocaleString()+' streets, '+r.reference.postcodes.toLocaleString()+' '+(US()?'ZIP codes':'postcodes')+(h.queued?' · '+h.queued+' queued':'');$('upbtn').disabled=false}
   else if(r.error){$('health').innerHTML='<b>Map unavailable:</b> '+esc(r.error);$('upbtn').disabled=true}
-  else{$('health').innerHTML='<span class="spin"></span><b>Preparing the '+esc(g.coverage||'')+' map</b> (one-off): '+esc((h.boot.slice(-1)[0]||'').slice(9));$('upbtn').disabled=true;healthT=setTimeout(health,4000)}
+  else{$('health').innerHTML='<span class="spin"></span><b>Preparing the '+esc(g.coverage||'')+' map</b> (one-off): '+esc((h.boot.slice(-1)[0]||'').slice(9));$('upbtn').disabled=!US();healthT=setTimeout(health,4000)}
  }catch(e){$('health').textContent='Server not reachable';healthT=setTimeout(health,5000)}
 }
 // ---------- region (UK / US) ----------
@@ -190,8 +204,12 @@ function applyRegion(recentre){
  map.removeControl(scaleCtl);scaleCtl=L.control.scale({imperial:US()}).addTo(map);
  $('droptitle').textContent=US()?'Drop fiber drawings here':'Drop fibre drawings here';
  $('droptext').textContent='PDF (including multi-page design packs), scanned JPG / PNG / TIF, or CAD DXF. No coordinates needed: FibreLocate reads the street names, finds the place on the '+(US()?'US Census street map ('+g.coverage+')':'Ordnance Survey map')+', and locks the drawing to the roads.';
- if(recentre)map.setView([g.view.lat,g.view.lng],g.view.zoom);
+ const sel=$('state');sel.hidden=!US();
+ if(US()&&g.states){sel.innerHTML=g.states.map(x=>'<option value="'+x.code+'"'+(x.code===state?' selected':'')+'>'+esc(x.name)+(x.built?'':' (builds on first use)')+'</option>').join('')}
+ const v=US()&&ST().view?ST().view:g.view;
+ if(recentre)map.setView([v.lat,v.lng],v.zoom);
 }
+$('state').onchange=e=>{state=e.target.value;try{localStorage.setItem('fl_state',state)}catch(err){}const v=ST().view;if(v&&!sel)map.setView([v.lat,v.lng],v.zoom);health()};
 async function switchRegion(k,keepSel){
  if(!REG[k]||k===region&&!keepSel)return;
  if(dirty)await save();
@@ -208,7 +226,7 @@ $('file').onchange=e=>upload(e.target.files);
 document.addEventListener('dragover',e=>{e.preventDefault()});
 document.addEventListener('drop',e=>{e.preventDefault();if(e.dataTransfer.files.length)upload(e.dataTransfer.files)});
 async function upload(files){
- const fd=new FormData();for(const f of files)fd.append('files',f);fd.append('hint',$('hint').value||'');fd.append('region',region);
+ const fd=new FormData();for(const f of files)fd.append('files',f);fd.append('hint',$('hint').value||'');fd.append('region',region);fd.append('state',state);
  $('upbtn').disabled=true;$('upbtn').textContent='Uploading…';
  try{const r=await fetch('/api/jobs',{method:'POST',body:fd});const j=await r.json();if(!r.ok)throw new Error(j.detail||'upload failed');
   await loadJobs();if(j[0])select(j[0].id)}catch(e){banner('Upload failed: '+e.message,'warn')}
@@ -221,7 +239,7 @@ async function loadJobs(){
  jobs=allJobs.filter(m=>(m.region||'gb')===region);
  $('jobs').innerHTML=jobs.length?jobs.map(m=>{
   const st=m.status==='running'||m.status==='queued'?'<span class="spin"></span>'+esc(m.step||m.status):(m.near?'near '+esc(m.near.name):'');
-  const pg=m.n_pages>1?' · sheet '+(m.page+1)+' of '+m.n_pages:'';
+  const pg=(m.n_pages>1?' · sheet '+(m.page+1)+' of '+m.n_pages:'')+(m.state&&US()?' · '+esc(m.state):'');
   return '<div class="job'+(m.id===sel?' on':'')+'" data-id="'+m.id+'" tabindex="0"><div class="f">'+esc(m.file)+pg+'</div><div class="s"><span class="pill '+esc(m.status)+'">'+esc(label(m.status))+'</span> '+st+(m.n_elements!=null&&m.status!=='running'?' · '+m.n_elements+' items':'')+(m.edited?' · edited':'')+'</div></div>'}).join(''):'<div class="pad note">No '+(US()?'US':'UK')+' drawings yet. Upload a PDF, scan or DXF.</div>';
  $('empty').hidden=!!jobs.length;$('views').hidden=!jobs.length;
  const busy=allJobs.some(m=>m.status==='queued'||m.status==='running');
@@ -254,7 +272,10 @@ function drawMap(fit){
   const p=f.properties;
   if(f.geometry.type==='LineString'){
    if(p.deleted)continue;
-   L.polyline(f.geometry.coordinates.map(c=>[c[1],c[0]]),{color:p.type==='OH'?'#2563eb':'#ea580c',weight:3,opacity:.85,dashArray:p.type==='OH'?'6 5':null}).addTo(routeLayer);continue}
+   const flagged=(p.checks||[]).length>0;
+   const ln=L.polyline(f.geometry.coordinates.map(c=>[c[1],c[0]]),{color:p.type==='OH'?'#2563eb':'#ea580c',weight:flagged?3:4,opacity:.88,dashArray:p.type==='OH'?'6 5':(flagged&&(p.checks||[]).includes('open end')?'2 4':null)}).addTo(routeLayer);
+   ln.on('click',e=>{L.DomEvent.stopPropagation(e);ln.bindPopup(spanPopup(f),{maxWidth:260}).openPopup(e.latlng)});
+   continue}
   if(p.deleted||!filt.types.has(p.type)||!filt.bands.has(p.band))continue;
   const mk=L.marker([f.geometry.coordinates[1],f.geometry.coordinates[0]],{draggable:true,icon:pin(p),title:(p.id||NAME[p.type])}).addTo(kitLayer);
   mk.on('click',()=>{selectFid(p.fid,false);mk.bindPopup(popup(f),{maxWidth:240}).openPopup()});
@@ -279,7 +300,39 @@ function popup(f){
  div.querySelector('[data-a=del]').onclick=()=>{p.deleted=true;touch();map.closePopup();refresh()};
  return div;
 }
-function refresh(){drawMap(false);drawSheet();renderKit()}
+function lenTxt(m){if(m==null)return '–';return US()?Math.round(m/0.3048).toLocaleString()+' ft':(m<100?m.toFixed(1):Math.round(m).toLocaleString())+' m'}
+function spanPopup(f){
+ const p=f.properties;const div=document.createElement('div');div.className='popup';
+ const ends=(p.from_id||p.from_type?esc(p.from_id||NAME[p.from_type]||'box'):'open end')+' → '+(p.to_id||p.to_type?esc(p.to_id||NAME[p.to_type]||'box'):'open end');
+ const w=p.written_m!=null?lenTxt(p.written_m)+(p.length_diff_m!=null&&(p.checks||[]).includes('written length differs from drawn')?' <span class="flag">differs</span>':' ✓'):'not written';
+ div.innerHTML='<b>'+esc(NAME[p.type]||p.type)+'</b><div class="note">'+ends+'</div>'+
+  '<dl class="kv" style="margin:6px 0"><dt>Measured</dt><dd>'+lenTxt(p.length_m)+'</dd><dt>Written on drawing</dt><dd>'+w+'</dd>'+
+  '<dt>Cable</dt><dd>'+(p.fibres?p.fibres+'F'+(p.fibres_source==='inferred'?' (carried along run)':''):'–')+'</dd>'+
+  (p.type==='UG'?'<dt>'+(US()?'Conduit':'Duct')+'</dt><dd>'+esc(p.duct||'–')+'</dd>':'')+'</dl>'+
+  ((p.checks||[]).length?'<div class="note flag">Check: '+esc(p.checks.join('; '))+'</div>':'')+
+  '<label>Fibre count</label><input type="text" inputmode="numeric" value="'+esc(p.fibres||'')+'">'+
+  '<div class="row"><button class="btn sm" data-a="del" type="button">Delete span</button></div>';
+ div.querySelector('input').onchange=e=>{const v=parseInt(e.target.value,10);p.fibres=isNaN(v)?null:v;p.fibres_source=isNaN(v)?null:'reviewer';p.edited=true;touch();renderQty()};
+ div.querySelector('[data-a=del]').onclick=()=>{p.deleted=true;touch();map.closePopup();refresh()};
+ return div;
+}
+function renderQty(){
+ const q=$('qty');if(!q)return;
+ const sp=features().filter(f=>f.geometry.type==='LineString'&&!f.properties.deleted).map(f=>f.properties);
+ if(!sp.length||sp[0].length_m==null){q.innerHTML='<div class="note">No spans on this drawing.</div>';return}
+ const row=(a,b,c)=>'<tr><td>'+a+'</td><td class="n">'+b+'</td><td class="n">'+(c??'')+'</td></tr>';
+ let h='<table class="qty"><tr class="h"><td>Route</td><td class="n">Measured</td><td class="n">Written</td></tr>';
+ for(const t of ['UG','OH']){const s=sp.filter(x=>x.type===t);if(!s.length)continue;const wr=s.filter(x=>x.written_m!=null);
+  h+=row(esc(NAME[t])+' · '+s.length+' spans',lenTxt(s.reduce((a,x)=>a+(x.length_m||0),0)),wr.length?lenTxt(wr.reduce((a,x)=>a+x.written_m,0))+' <span class="note">('+wr.length+')</span>':'–')}
+ const cab={},duct={};for(const x of sp){if(x.fibres){const k=x.fibres+'F '+(x.type==='OH'?'aerial':'underground');cab[k]=(cab[k]||0)+(x.length_m||0)}if(x.duct)duct[x.duct]=(duct[x.duct]||0)+(x.length_m||0)}
+ if(Object.keys(cab).length){h+='<tr class="h"><td>Cable</td><td></td><td></td></tr>';for(const k of Object.keys(cab).sort((a,b)=>parseInt(b)-parseInt(a)))h+=row(esc(k),lenTxt(cab[k]))}
+ if(Object.keys(duct).length){h+='<tr class="h"><td>'+(US()?'Conduit':'Duct')+'</td><td></td><td></td></tr>';for(const k of Object.keys(duct).sort())h+=row(esc(k),lenTxt(duct[k]))}
+ h+='</table>';
+ const open=sp.filter(x=>(x.checks||[]).includes('open end')).length,diff=sp.filter(x=>(x.checks||[]).includes('written length differs from drawn')).length,nof=sp.filter(x=>!x.fibres).length;
+ h+='<p class="note" style="margin:8px 0 0">'+(diff?'<span class="flag">'+diff+' span'+(diff>1?'s':'')+' where written and measured lengths differ.</span> ':'')+(open?open+' open end'+(open>1?'s':'')+' (cable runs off the sheet or the trace broke). ':'')+(nof?nof+' span'+(nof>1?'s':'')+' without a fibre count. ':'')+'Click a span to check or correct it.</p>';
+ q.innerHTML=h;
+}
+function refresh(){drawMap(false);drawSheet();renderKit();renderQty()}
 $('op').oninput=e=>{if(overlay)overlay.setOpacity(e.target.value/100)};
 map.on('click',e=>{
  if(manual){manualMapClick(e.latlng);return}
@@ -321,6 +374,7 @@ function renderDetail(){
  let head='<div class="pad"><h2 style="overflow-wrap:anywhere">'+esc(m.file)+(m.n_pages>1?' · sheet '+(m.page+1):'')+'</h2><span class="pill '+esc(st)+'">'+esc(label(st))+'</span>'+(m.near?' <span class="note">near '+esc(m.near.name)+'</span>':'')+
  (st==='failed'?'<p class="note">'+esc(r.reason||m.reason||'Could not find a consistent position.')+' Add a town or '+(US()?'ZIP code':'postcode')+' below, or fix it by hand.</p>':'')+
  (st==='uncertain'?'<p class="note">The best pose failed the self-check (street labels don\'t sit on their streets). Treat positions as unverified: add a hint or fix by hand.</p>':'')+
+ (r.state_hint&&r.state_hint!==m.state?'<p class="note"><b>'+esc((((REG.us||{}).states||[]).find(x=>x.code===r.state_hint)||{}).name||r.state_hint)+'?</b> The title block points there. <button class="btn sm" id="restate" type="button">Re-run in '+esc(r.state_hint)+'</button></p>':'')+
  (st==='error'?'<p class="note">'+esc(m.error)+'</p>':'');
  const kv=[];
  if(r.drawing_type==='schematic')kv.push(['Drawing type','Schematic (placed from labels)']);
@@ -335,21 +389,23 @@ function renderDetail(){
  const kit='<div class="blk"><div class="row" style="margin-bottom:6px"><h3 style="margin:0">Network kit</h3><span class="saved" id="saved">'+(m.edited?'Edits saved':'')+'</span></div>'+
  '<div class="filters">'+Object.keys(COL).map(t=>'<label><input type="checkbox" data-t="'+t+'"'+(filt.types.has(t)?' checked':'')+'><i class="dot" style="background:'+COL[t]+'"></i>'+NAME[t]+'</label>').join('')+'</div>'+
  '<div class="row" style="margin-bottom:8px"><button class="btn sm" id="addkit" type="button">Add missing item</button><button class="btn sm" id="verall" type="button">Verify all High</button></div><div id="kit"></div></div>';
+ const qty='<div class="blk"><h3>Quantities</h3><div id="qty"></div></div>';
  const fix='<div class="blk"><h3>Wrong place, or not found?</h3><div class="row"><input type="text" id="rhint" placeholder="'+(US()?'Town or ZIP code':'Town, village or postcode')+'" value="'+esc((m.hints||[]).join('; '))+'"><button class="btn sm" id="rerun" type="button">Re-run</button></div>'+
  (m.preview&&r.drawing_type!=='schematic'?'<div class="row" style="margin-top:8px"><button class="btn sm" id="manual" type="button">Fix position by hand</button><span class="note">click 2 to 4 matching points</span></div>':'')+'<div id="manualbox"></div><p class="note" style="margin:8px 0 0">Re-running replaces your edits.</p></div>';
- const exp='<div class="blk"><h3>Export</h3><div class="exp">'+[['geojson','GeoJSON'],['gpkg','GeoPackage'],['shp','Shapefile'],['kml','Google Earth (KML)'],['csv','CSV (points)'],['dxf',US()?'CAD (DXF, State Plane ft)':'CAD (DXF, BNG)']].map(e=>'<button class="btn sm" data-x="'+e[0]+'" type="button">'+e[1]+'</button>').join('')+
+ const exp='<div class="blk"><h3>Export</h3><div class="exp"><button class="btn sm pri" data-x="package" type="button" style="grid-column:1/-1">Construction package (ZIP)</button><button class="btn sm" data-x="spans" type="button">Spans (CSV)</button><button class="btn sm" data-x="boq" type="button">Bill of quantities</button>'+[['geojson','GeoJSON'],['gpkg','GeoPackage'],['shp','Shapefile'],['kml','Google Earth (KML)'],['csv','CSV (points)'],['dxf',US()?'CAD (DXF, State Plane)':'CAD (DXF, BNG)']].map(e=>'<button class="btn sm" data-x="'+e[0]+'" type="button">'+e[1]+'</button>').join('')+
  (m.overlay?'<button class="btn sm" data-x="image" type="button" style="grid-column:1/-1">Georeferenced drawing (PNG + world file)</button>':'')+'</div><p class="note" style="margin:8px 0 0">Coordinates in WGS84 and '+esc(r.export_name||'British National Grid')+'; includes your edits. Deleted items are left out.</p></div>';
  const info='<div class="blk">'+(r.legend_learned&&r.legend_learned.length?'<div class="note">Legend learned from the sheet: '+r.legend_learned.map(e=>esc(e.label)).join('; ')+'</div>':'')+
  ((r.notes||[]).length?'<div class="note" style="margin-top:6px">'+(r.notes||[]).map(esc).join(' ')+'</div>':'')+
  '<details style="margin-top:8px"><summary>Processing log</summary><pre class="log">'+esc((r.log||[]).join('\n'))+'</pre></details>'+
  '<div class="row" style="margin-top:10px"><button class="btn sm" id="del" type="button">Remove drawing</button></div></div>';
- $('detail').innerHTML=head+(els.length||st==='located'||st==='uncertain'?kit:'')+fix+(cur.features&&cur.features.features.length?exp:'')+info;
- renderKit();
+ $('detail').innerHTML=head+(els.length||st==='located'||st==='uncertain'?kit+qty:'')+fix+(cur.features&&cur.features.features.length?exp:'')+info;
+ renderKit();renderQty();
  for(const c of document.querySelectorAll('.filters input'))c.onchange=()=>{c.checked?filt.types.add(c.dataset.t):filt.types.delete(c.dataset.t);refresh()};
  const add=$('addkit');if(add)add.onclick=()=>{addMode=true;setView(view==='sheet'?'map':view);map.getContainer().style.cursor='crosshair';banner('Click the map where the missing item is.','info')};
  const va=$('verall');if(va)va.onclick=()=>{for(const f of features())if(f.properties.band==='High')f.properties.verified=true;touch();refresh()};
  $('rerun').onclick=async()=>{await fetch('/api/jobs/'+m.id+'/rerun',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hint:$('rhint').value})});await loadJobs();select(m.id)};
  const mb=$('manual');if(mb)mb.onclick=startManual;
+ const rs=$('restate');if(rs)rs.onclick=async()=>{await fetch('/api/jobs/'+m.id+'/rerun',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hint:$('rhint').value,state:r.state_hint})});await loadJobs();select(m.id)};
  for(const b of document.querySelectorAll('[data-x]'))b.onclick=async()=>{if(dirty)await save();window.location.href='/api/jobs/'+m.id+'/export/'+b.dataset.x};
  $('del').onclick=async()=>{if(!window.confirm||true){await fetch('/api/jobs/'+m.id,{method:'DELETE'});sel=null;cur=null;$('detail').innerHTML='<div class="pad note">Removed.</div>';kitLayer.clearLayers();routeLayer.clearLayers();if(overlay){map.removeLayer(overlay);overlay=null}loadJobs()}};
 }

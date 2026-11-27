@@ -87,6 +87,64 @@ def route_scores(gt, res, tol=5.0, frame_world=None):
     return dict(coverage=float(cov), precision=float(prec), gt_len=float(G.length), pred_len=float(Pu.length))
 
 
+def _num(written):
+    import re
+    m = re.match(r"\s*(\d+(?:\.\d+)?)", str(written or ""))
+    return float(m.group(1)) if m else None
+
+
+def span_scores(gt, res, tol=8.0):
+    """Spans kit-to-kit: matched by both end positions and type; then length, written length and fibre count."""
+    G = [g for g in gt.get("spans", [])]
+    P = [p for p in res.get("spans", []) if p.get("a") is not None and p.get("b") is not None]
+    if not G:
+        return None
+    us = gt.get("us")
+    out = dict(gt=len(G), pred=len(P), matched=0, len_err=[], written_ok=0, written_n=0, fibre_ok=0, fibre_n=0,
+               fibre_cov=0, duct_ok=0, duct_n=0)
+    if P:
+        C = np.full((len(G), len(P)), 1e6)
+        for i, g in enumerate(G):
+            ga, gb = np.array(g["coords"][0]), np.array(g["coords"][-1])
+            for j, p in enumerate(P):
+                if p["type"] != g["type"]:
+                    continue
+                pa, pb = np.array(p["coords"][0]), np.array(p["coords"][-1])
+                d = min(max(np.hypot(*(ga - pa)), np.hypot(*(gb - pb))), max(np.hypot(*(ga - pb)), np.hypot(*(gb - pa))))
+                if d <= tol:
+                    C[i, j] = d
+        r, c = linear_sum_assignment(C)
+        for i, j in zip(r, c):
+            if C[i, j] > tol:
+                continue
+            g, p = G[i], P[j]
+            out["matched"] += 1
+            out["len_err"].append(abs(p["length_m"] - g["length_m"]))
+            if g.get("labelled") and g.get("drawn"):
+                out["written_n"] += 1
+                if p.get("written_m") is not None:
+                    v = p["written_m"] / 0.3048 if us else p["written_m"]
+                    out["written_ok"] += int(abs(v - _num(g["written"])) < 0.6)
+            if p.get("fibres"):
+                out["fibre_cov"] += 1
+                out["fibre_n"] += 1
+                out["fibre_ok"] += int(p["fibres"] == g.get("fibres"))
+            if g.get("duct") and p.get("duct"):
+                out["duct_n"] += 1
+                out["duct_ok"] += int(_num(p["duct"]) == _num(g["duct"]))
+    le = np.array(out["len_err"]) if out["len_err"] else np.array([])
+    out.update(recall=out["matched"] / len(G), precision=(out["matched"] / len(P)) if P else None,
+               len_err_median=float(np.median(le)) if len(le) else None,
+               written_acc=(out["written_ok"] / out["written_n"]) if out["written_n"] else None,
+               fibre_acc=(out["fibre_ok"] / out["fibre_n"]) if out["fibre_n"] else None,
+               fibre_coverage=(out["fibre_cov"] / out["matched"]) if out["matched"] else None)
+    gt_len = {t: sum(g["length_m"] for g in G if g["type"] == t) for t in ("UG", "OH")}
+    pr_len = {t: sum(p["length_m"] for p in P if p["type"] == t) for t in ("UG", "OH")}
+    out["boq_len_ratio"] = {t: (pr_len[t] / gt_len[t]) if gt_len[t] else None for t in ("UG", "OH")}
+    del out["len_err"]
+    return out
+
+
 def score_case(gt, res):
     schem = gt["kind"] == "schematic"
     max_d = 400.0 if schem else 25.0
@@ -107,5 +165,6 @@ def score_case(gt, res):
         within_3m=float((errs < 3).mean()) if len(errs) else None,
         within_5m=float((errs < 5).mean()) if len(errs) else None,
         by_type=m["by_type"], routes=rs, time_s=res.get("timings_s", {}).get("total"),
+        spans=span_scores(gt, res) if not schem else None,
         pairs=m["pairs"],
     )

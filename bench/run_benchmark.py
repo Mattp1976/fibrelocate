@@ -41,6 +41,12 @@ def main(ids=None, out=os.environ.get("FL_OUT", "out/bench")):
               f"sheet_err={('%.1f' % fe) if fe is not None else '  - '} el_med={('%.1f' % sc['err_median']) if sc['err_median'] is not None else '-'} "
               f"recall={('%.2f' % sc['recall']) if sc['recall'] is not None else '-'} prec={('%.2f' % sc['precision']) if sc['precision'] is not None else '-'} "
               f"t={sc['time_s']}s", flush=True)
+        sp = sc.get("spans")
+        if sp:
+            f = lambda v: "-" if v is None else f"{v:.2f}"
+            print(f"      spans: recall={f(sp['recall'])} prec={f(sp['precision'])} len_err_med={f(sp['len_err_median'])}m "
+                  f"written={sp['written_ok']}/{sp['written_n']} fibres={sp['fibre_ok']}/{sp['fibre_n']} "
+                  f"(coverage {f(sp['fibre_coverage'])}) duct={sp['duct_ok']}/{sp['duct_n']}", flush=True)
     json.dump(dict(rows=rows, reference_load_s=load_s), open(os.path.join(out, "scores.json"), "w"), indent=1, default=float)
     return rows
 

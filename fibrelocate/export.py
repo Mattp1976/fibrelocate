@@ -178,6 +178,174 @@ def to_dxf(fc):
     return s.getvalue().encode(), "image/vnd.dxf", "dxf"
 
 
+# ---------------------------------------------------------------------------
+# spans, bill of quantities, construction package
+# ---------------------------------------------------------------------------
+SCHEMA_DIR = os.path.join(os.path.dirname(__file__), "schemas")
+
+
+def load_schema(name="fibrelocate"):
+    name = re.sub(r"[^a-z0-9_-]", "", (name or "fibrelocate").lower()) or "fibrelocate"
+    p = os.path.join(SCHEMA_DIR, name + ".json")
+    if not os.path.exists(p):
+        p = os.path.join(SCHEMA_DIR, "fibrelocate.json")
+    with open(p) as f:
+        return json.load(f)
+
+
+def _live(fc, kind):
+    return [f for f in fc.get("features", []) if not f.get("properties", {}).get("deleted")
+            and f["geometry"]["type"] == kind]
+
+
+def _len_m(coords, tf):
+    xy = np.array([tf.transform(lon, lat) for lon, lat in coords])
+    return float(np.hypot(*np.diff(xy, axis=0).T).sum()) if len(xy) > 1 else 0.0
+
+
+def span_rows(fc):
+    """One row per span, lengths re-measured from the (possibly edited) geometry in the metric grid."""
+    inf = info(fc)
+    reg = inf["region"]
+    tf = transformer("EPSG:4326", inf["crs"])
+    us = reg == "us"
+    rows = []
+    for f in _live(fc, "LineString"):
+        p = f["properties"]
+        L = _len_m(f["geometry"]["coordinates"], tf)
+        wv = p.get("written_m")
+        rows.append(dict(sid=p.get("sid", p.get("fid")), type=p.get("type"), type_name=type_name(p.get("type"), reg),
+                         from_id=p.get("from_id") or "", to_id=p.get("to_id") or "", from_type=p.get("from_type") or "",
+                         to_type=p.get("to_type") or "", length=round(L / 0.3048 if us else L, 1),
+                         written=p.get("written") or "",
+                         written_value=(round(wv / 0.3048 if us else wv, 1) if wv is not None else ""),
+                         fibres=p.get("fibres") or "", fibres_source=p.get("fibres_source") or "", duct=p.get("duct") or "",
+                         duct_source=p.get("duct_source") or "", checks="; ".join(p.get("checks") or []),
+                         _m=L, _wm=wv))
+    return rows
+
+
+def boq_from_fc(fc):
+    inf = info(fc)
+    us = inf["region"] == "us"
+    unit, k = ("ft", 1 / 0.3048) if us else ("m", 1.0)
+    rows = span_rows(fc)
+    out = []
+    for t in ("UG", "OH"):
+        sel = [r for r in rows if r["type"] == t]
+        wr = [r for r in sel if r["_wm"] is not None]
+        out.append(("Route", type_name(t, inf["region"]), len(sel), round(sum(r["_m"] for r in sel) * k, 1),
+                    round(sum(r["_wm"] for r in wr) * k, 1) if wr else "", unit))
+    cable, duct = {}, {}
+    for r in rows:
+        if r["fibres"]:
+            key = f"{r['fibres']}F {'aerial' if r['type'] == 'OH' else 'underground'}"
+            cable[key] = cable.get(key, 0) + r["_m"] * k
+        if r["duct"]:
+            duct[r["duct"]] = duct.get(r["duct"], 0) + r["_m"] * k
+    for key in sorted(cable, key=lambda x: (x.split()[1], -int(x.split("F")[0]))):
+        out.append(("Cable", key, "", round(cable[key], 1), "", unit))
+    for key in sorted(duct):
+        out.append(("Duct / conduit", key, "", round(duct[key], 1), "", unit))
+    kit = {}
+    for f in _live(fc, "Point"):
+        t = f["properties"].get("type")
+        kit[t] = kit.get(t, 0) + 1
+    for t in ("CAB", "SC", "CH", "POLE", "DP"):
+        if kit.get(t):
+            out.append(("Kit", type_name(t, inf["region"]), kit[t], "", "", "each"))
+    flagged = sum(1 for r in rows if r["checks"])
+    out.append(("Checks", "spans flagged for review", flagged, "", "", "spans"))
+    return out
+
+
+def to_boq_csv(fc):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["section", "item", "count", "measured", "written", "unit"])
+    for r in boq_from_fc(fc):
+        w.writerow(r)
+    return buf.getvalue().encode(), "text/csv", "csv"
+
+
+def _mapped(rows, layer, schema):
+    m = schema["layers"][layer]["fields"]
+    return [{m.get(k, k): v for k, v in r.items() if not k.startswith("_")} for r in rows]
+
+
+def to_spans_csv(fc, schema=None):
+    schema = schema or load_schema()
+    rows = _mapped(span_rows(fc), "spans", schema)
+    buf = io.StringIO()
+    if rows:
+        w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+    return buf.getvalue().encode(), "text/csv", "csv"
+
+
+def kit_rows(fc):
+    inf = info(fc)
+    tf = transformer("EPSG:4326", inf["export_crs"])
+    out = []
+    for f in _live(fc, "Point"):
+        p = f["properties"]
+        lon, lat = f["geometry"]["coordinates"]
+        x, y = tf.transform(lon, lat)
+        out.append(dict(fid=p.get("fid"), id=p.get("id") or "", type=p.get("type"), type_name=type_name(p.get("type"), inf["region"]),
+                        band=p.get("band"), confidence=p.get("confidence"), verified=bool(p.get("verified")),
+                        moved=bool(p.get("moved")), longitude=lon, latitude=lat, x=round(x, 2), y=round(y, 2)))
+    return out
+
+
+def to_package(fc, stem="fibrelocate", schema_name=None):
+    """Everything a construction platform imports: kit + spans (GeoPackage, CSV), bill of quantities,
+    the field mapping used and a data dictionary."""
+    schema = load_schema(schema_name)
+    inf = info(fc)
+    kit = _mapped(kit_rows(fc), "kit", schema)
+    spans_r = span_rows(fc)
+    spans = _mapped(spans_r, "spans", schema)
+    lk, ls = schema["layers"]["kit"]["name"], schema["layers"]["spans"]["name"]
+    buf = io.BytesIO()
+    with tempfile.TemporaryDirectory() as d, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        gp = os.path.join(d, f"{stem}.gpkg")
+        pts = _live(fc, "Point")
+        if kit:
+            g = gpd.GeoDataFrame(kit, geometry=[shape(f["geometry"]) for f in pts], crs="EPSG:4326").to_crs(inf["export_crs"])
+            g.to_file(gp, layer=lk, driver="GPKG")
+        lines = _live(fc, "LineString")
+        if spans:
+            g = gpd.GeoDataFrame(spans, geometry=[shape(f["geometry"]) for f in lines], crs="EPSG:4326").to_crs(inf["export_crs"])
+            g.to_file(gp, layer=ls, driver="GPKG")
+        if os.path.exists(gp):
+            z.write(gp, f"{stem}.gpkg")
+        for name, rows in ((lk, kit), (ls, spans)):
+            sb = io.StringIO()
+            if rows:
+                w = csv.DictWriter(sb, fieldnames=list(rows[0].keys()))
+                w.writeheader()
+                w.writerows(rows)
+            z.writestr(f"{name}.csv", sb.getvalue())
+        z.writestr("bill_of_quantities.csv", to_boq_csv(fc)[0])
+        z.writestr("field_mapping.json", json.dumps(schema, indent=1))
+        unit = "US survey feet" if inf["export_units"] == "ftUS" else "metres"
+        z.writestr("README.txt", "\n".join([
+            f"FibreLocate construction package: {stem}",
+            f"Grid: {inf['export_name']} ({inf['export_crs']}), lengths in {'feet' if inf['region'] == 'us' else 'metres'}.",
+            f"Field mapping: {schema['name']} (field_mapping.json). Grid coordinates in {unit}.",
+            "",
+            f"{stem}.gpkg   layers '{lk}' (points) and '{ls}' (lines), in the grid above",
+            f"{lk}.csv / {ls}.csv   the same as tables",
+            "bill_of_quantities.csv   route lengths, cable by fibre count, duct, kit counts, spans flagged",
+            "",
+            "Spans run kit to kit. measured_length is re-measured from the reviewed geometry; written_length is what",
+            "the drawing says. fibre_count_source / duct_source: 'label' = read off the drawing, 'inferred' = carried",
+            "along the cable run from a labelled span. checks lists anything a reviewer should look at.",
+        ]))
+    return buf.getvalue(), "application/zip", "zip"
+
+
 def _quad_world(H, quad):
     q = np.c_[quad, np.ones(len(quad))] @ np.asarray(H).T
     return q[:, :2] / q[:, 2:3]

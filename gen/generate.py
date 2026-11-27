@@ -111,6 +111,101 @@ SYM_MM = dict(CAB=(4.0, 2.4), CH=(2.6, 2.6), POLE=(2.3, 2.3), SC=(2.9, 2.9), DP=
 US_NET_FUNCS = ["Local Road", "Secondary Road"]
 
 
+def cable_spec(route, us):
+    """What the designer writes on a cable run: fibre count by depth in the tree, duct for underground."""
+    dep = route.get("depth", 3)
+    fibres = 144 if dep == 0 else (48 if dep <= 2 else (24 if dep <= 4 else 12))
+    duct = None
+    if route["type"] == "UG":
+        n = 2 if dep == 0 else 1
+        duct = f'{n}-1.25" HDPE' if us else f"{n}x 50mm duct"
+    return fibres, duct
+
+
+def compute_spans(routes, us, rng):
+    """Spans between consecutive drawn kit along each cable run, with the quantities a designer writes."""
+    from shapely.ops import substring
+    spans = []
+    for ri, r in enumerate(routes):
+        line = LineString(r["coords"])
+        if line.length < 1:
+            continue
+        kept = [e for e in r.get("elems", []) if "id" in e]
+        pos = []
+        for e in kept:
+            d = line.project(Point(*e["xy"]))
+            if not pos or e is not pos[-1][1]:
+                pos.append((d, e))
+        pos.sort(key=lambda t: t[0])
+        fibres, duct = cable_spec(r, us)
+        rs = []
+        for (d0, a), (d1, b) in zip(pos[:-1], pos[1:]):
+            if d1 - d0 < 3.0 or a is b:
+                continue
+            g = substring(line, d0, d1)
+            L = float(g.length)
+            written = f"{int(round(L / 0.3048))}'" if us else f"{int(round(L))}m"
+            rs.append(dict(route=ri, type=r["type"], from_id=a["id"], to_id=b["id"], from_type=a["type"], to_type=b["type"],
+                           length_m=round(L, 2), written=written, fibres=fibres, duct=duct, coords=np.asarray(g.coords)[:, :2],
+                           labelled=bool(rng.random() > 0.1), callout=False))
+        if rs:
+            longest = max(rs, key=lambda q: q["length_m"])
+            longest["callout"] = True
+            longest["labelled"] = True
+        spans += rs
+    return spans
+
+
+def span_label(sp, us):
+    if not sp["labelled"]:
+        return None
+    t = sp["written"]
+    if sp["callout"]:
+        t += f" {sp['fibres']}F" + (f" {sp['duct']}" if sp["duct"] else "")
+    return t
+
+
+def draw_span_labels(c, case, xf, boxes, size_pt=5.0):
+    """Quantity labels along spans, rotated with the span, on whichever side is free."""
+    us = case.get("us")
+    fb = box(*FRAME).buffer(-3)
+    size_mm = size_pt * 0.3528
+    out = []
+    for sp in case["_spans"]:
+        t = span_label(sp, us)
+        if not t:
+            continue
+        P = xf(sp["coords"])
+        ls = LineString(P)
+        if ls.length < 4:
+            continue
+        tl = 0.5 * size_mm * len(t)
+        done = False
+        for f in (0.5, 0.35, 0.65, 0.25, 0.75):
+            p = ls.interpolate(f, normalized=True)
+            q1 = ls.interpolate(max(0, f * ls.length - 1.5))
+            q2 = ls.interpolate(min(ls.length, f * ls.length + 1.5))
+            ang = upright(math.degrees(math.atan2(q2.y - q1.y, q2.x - q1.x)))
+            a = math.radians(ang)
+            u = np.array([math.cos(a), math.sin(a)])
+            v = np.array([-u[1], u[0]])
+            for side in (1, -1):
+                c0 = np.array([p.x, p.y]) + v * side * (size_mm * 0.9 + 0.6)
+                corners = [c0 + u * tl / 2 * sx + v * size_mm * 0.6 * sy for sx, sy in [(-1, -1), (1, -1), (1, 1), (-1, 1)]]
+                bx = Polygon(corners)
+                if not fb.contains(bx) or any(bx.intersects(b) for b in boxes):
+                    continue
+                boxes.append(bx)
+                text_rot(c, c0[0], c0[1], t, size_pt, ang, rgb=(0.12, 0.12, 0.12))
+                out.append(dict(span=sp, text=t, sheet=c0.tolist()))
+                done = True
+                break
+            if done:
+                break
+        sp["drawn"] = done
+    return out
+
+
 def place_key(R, town):
     return norm_place_us(place_queries_us(town)[-1].title()) if R.region == "us" else norm_name(town)
 
@@ -313,6 +408,7 @@ def build_network(R, poly, rng, style_name, kind="lld"):
     cab = add_elem("CAB", cab_xy, ang=math.atan2(v0[1], v0[0]), meta=dict(street=d0.get("name"), node=root))
     node_elem[root] = cab
 
+    depth_of = nx.single_source_shortest_path_length(T, root)
     for a, b in nx.bfs_edges(T, root):
         ln, d = edge_line(a, b)
         nm = d.get("name") or f"_{a}"
@@ -321,6 +417,7 @@ def build_network(R, poly, rng, style_name, kind="lld"):
         L = ln.length
         start_e = node_elem.get(a, cab)
         pts_chain = [start_e["xy"]]
+        chain = [start_e]
         if meth == "UG":
             off = off_ug * sd
             ds = []
@@ -332,13 +429,15 @@ def build_network(R, poly, rng, style_name, kind="lld"):
                 xy, v = offset_point(ln, dk, off)
                 e = add_elem("CH", xy, meta=dict(street=d.get("name"), node=None))
                 pts_chain.append(e["xy"])
+                chain.append(e)
             end_d = max(L - 7.0, L * 0.6)
             xy, v = offset_point(ln, end_d, off)
             e = add_elem("CH", xy, meta=dict(street=d.get("name"), node=b, junction=T.out_degree[b] >= 1))
             node_elem[b] = e
+            chain.append(e)
             path = offset_path(ln, min(6.0, L * 0.2), end_d, off)
             route = np.vstack([start_e["xy"], path, e["xy"]])
-            routes.append(dict(type="UG", coords=route))
+            routes.append(dict(type="UG", coords=route, elems=chain, depth=depth_of.get(a, 0)))
         else:
             off = off_oh * sd
             ds = list(np.arange(rng.uniform(15, 30), L - 10, rng.uniform(*pole_gap)))
@@ -346,11 +445,13 @@ def build_network(R, poly, rng, style_name, kind="lld"):
                 xy, v = offset_point(ln, dk, off)
                 e = add_elem("POLE", xy, meta=dict(street=d.get("name"), node=None))
                 pts_chain.append(e["xy"])
+                chain.append(e)
             xy, v = offset_point(ln, max(L - 6.0, L * 0.6), off)
             e = add_elem("POLE", xy, meta=dict(street=d.get("name"), node=b, junction=T.out_degree[b] >= 1))
             node_elem[b] = e
             pts_chain.append(e["xy"])
-            routes.append(dict(type="OH", coords=np.array(pts_chain)))
+            chain.append(e)
+            routes.append(dict(type="OH", coords=np.array(pts_chain), elems=chain, depth=depth_of.get(a, 0)))
 
     # specialise some nodes into splice closures / DPs
     for e in elems:
@@ -664,6 +765,11 @@ def render_pdf(path, case, R, rng):
                 break
         placed_id_boxes.append(bx)
         text_rot(c, X[0] + dx, X[1] + dy, e["id"], 4.6, 0, rgb=(0.15, 0.15, 0.15), center=False)
+    if case.get("_spans") is not None and kind != "hld":
+        for e in case["_elems"]:                      # keep labels off the symbols themselves
+            X = e["_sheet"]
+            placed_id_boxes.append(box(X[0] - 1.8, X[1] - 1.8, X[0] + 1.8, X[1] + 1.8))
+        draw_span_labels(c, case, xf, placed_id_boxes)
     c.restoreState()
     # ---------------- frame, legend, title ----------------
     c.setStrokeColorRGB(0, 0, 0)
@@ -957,6 +1063,23 @@ def render_dxf(path, case, R, rng):
         ang = math.degrees(e["ang"] + alpha) if e["type"] == "CAB" else 0.0
         msp.add_blockref(st["blocks"][e["type"]], tuple(lp), dxfattribs={"layer": "FTTP_NODES", "rotation": ang})
         msp.add_text(e["id"], height=1.6 * u, dxfattribs={"layer": "FTTP_LABEL", "insert": (lp[0] + 2.5 * u, lp[1] + 2.0 * u)})
+    if case.get("_spans"):
+        doc.layers.add("FTTP_QTY", color=7)
+        for sp in case["_spans"]:
+            t = span_label(sp, us)
+            if not t:
+                continue
+            g = LineString(sp["coords"])
+            mid = g.interpolate(0.5, normalized=True)
+            q1, q2 = g.interpolate(max(0, g.length / 2 - 1)), g.interpolate(min(g.length, g.length / 2 + 1))
+            lp = L([[mid.x, mid.y]])[0]
+            l1, l2 = L([[q1.x, q1.y]])[0], L([[q2.x, q2.y]])[0]
+            ang = upright(math.degrees(math.atan2(l2[1] - l1[1], l2[0] - l1[0])))
+            nv = np.array([-math.sin(math.radians(ang)), math.cos(math.radians(ang))])
+            tp = lp + nv * 2.2 * u
+            tt = msp.add_text(t, height=1.4 * u, rotation=ang, dxfattribs={"layer": "FTTP_QTY"})
+            tt.set_placement(tuple(tp), align=ezdxf.enums.TextEntityAlignment.MIDDLE_CENTER)
+            sp["drawn"] = True
     # title block off to the right of the site
     ext = L(np.array(poly.exterior.coords), warped=False)
     tx, ty = ext[:, 0].max() + 30 * u, ext[:, 1].max()
@@ -1086,6 +1209,7 @@ def make_case(R, spec, out_dir, seed=0):
                 dxf_rot=math.radians(extra.get("dxf_rot", 0)))
     case.update(_xf=xf, _poly=poly, _elems=elems, _routes=routes, _G=G, _T=T, _warp=warp,
                 _net_link_idx=[G.edges[e]["idx"] for e in G.edges])
+    case["_spans"] = compute_spans(routes, us, rng) if kind != "schematic" else []
     if us:
         case["type_label"] = case["type_label"].replace("CAD file (local grid)", "CAD file (feet, local grid)")
     if extra.get("postcode"):
@@ -1138,6 +1262,8 @@ def make_case(R, spec, out_dir, seed=0):
     gt["elements"] = [dict(id=e["id"], type=e["type"], x=float(e["xy"][0]), y=float(e["xy"][1]),
                            loc_text=e.get("loc_text")) for e in case["_elems"]]
     gt["routes"] = [dict(type=r["type"], coords=np.asarray(r["coords"]).round(2).tolist()) for r in routes] if kind != "schematic" else []
+    gt["spans"] = [dict({k: v for k, v in sp.items() if k != "coords"}, coords=np.asarray(sp["coords"]).round(2).tolist(),
+                        drawn=bool(sp.get("drawn"))) for sp in case.get("_spans", [])]
     gt["frame_dcs"] = None
     if dcs == "sheet_mm":
         gt["frame_dcs"] = [[FRAME[0], FRAME[1]], [FRAME[2], FRAME[1]], [FRAME[2], FRAME[3]], [FRAME[0], FRAME[3]]]

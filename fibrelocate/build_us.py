@@ -29,15 +29,38 @@ import geopandas as gpd
 import shapely
 from shapely.ops import substring
 
-from .regions import US_FUNCTION, norm_name_us, norm_place_us, route_aliases, strip_lsad
+from .regions import US_FUNCTION, US_STATES, norm_name_us, norm_place_us, route_aliases, strip_lsad, state_plane_for, utm_for
 from .build_reference import build_streets, tile_key, TILE
 
 TIGER = "https://www2.census.gov/geo/tiger/TIGER2024"
 GAZ = "https://www2.census.gov/geo/docs/maps-data/data/gazetteer/2024_Gazetteer"
-# USPS code: (state FIPS, name, internal metric CRS, export CRS, export units, export CRS name)
-STATES = {
-    "NJ": ("34", "New Jersey", "EPSG:32111", "EPSG:3424", "ftUS", "NAD83 / New Jersey State Plane (US ft)"),
-}
+
+
+def _state_entry(st):
+    """(state FIPS, name, internal metric CRS, default export CRS, export units, export CRS name).
+    Internal grid: NJ State Plane in metres (the first store built), otherwise NAD83 UTM for the state's centre
+    (conformal: shapes and local scale hold, which is what the fit needs). Exports pick the State Plane zone
+    for each drawing's own location."""
+    fips, name, lat, lon, _ = US_STATES[st]
+    if st == "NJ":
+        return (fips, name, "EPSG:32111", "EPSG:3424", "ftUS", "NAD83 / New Jersey State Plane (US ft)")
+    sp = state_plane_for(lon, lat)
+    crs = utm_for(lon, lat)
+    if sp:
+        return (fips, name, crs, sp[0], sp[2], sp[1])
+    return (fips, name, crs, crs, "m", f"NAD83 / UTM ({crs})")
+
+
+class _States(dict):
+    def __missing__(self, st):
+        if st not in US_STATES:
+            raise KeyError(st)
+        self[st] = _state_entry(st)
+        return self[st]
+
+
+# USPS code -> entry, computed on first use
+STATES = _States()
 MAX_PIECE = 500.0          # long TIGER features are cut so every tile loads what passes through it
 
 
@@ -67,9 +90,17 @@ def _gaz(zip_path):
     return d
 
 
+def _gaz_path(raw_dir, name):
+    """National gazetteers are shared by every state build: keep them beside the per-state folders."""
+    d = os.path.join(os.path.dirname(os.path.abspath(raw_dir)), "_gaz") if os.path.basename(os.path.abspath(raw_dir)) in US_STATES \
+        else raw_dir
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, name)
+
+
 def counties(state, raw_dir, log=print):
     fips = STATES[state][0]
-    cz = os.path.join(raw_dir, "2024_Gaz_cousubs_national.zip")
+    cz = _gaz_path(raw_dir, "2024_Gaz_cousubs_national.zip")
     if not os.path.exists(cz):
         _download(f"{GAZ}/2024_Gaz_cousubs_national.zip", cz, log)
     g = _gaz(cz)
@@ -81,14 +112,16 @@ def download_state(state, raw_dir, log=print):
     fips = STATES[state][0]
     cs = counties(state, raw_dir, log)
     log(f"downloading TIGER/Line roads for {len(cs)} {STATES[state][1]} counties ...")
-    for c in cs:
+    for n, c in enumerate(cs):
         for kind in ("roads", "featnames"):
             f = f"tl_2024_{fips}{c}_{kind}.zip"
             p = os.path.join(raw_dir, f)
             if not os.path.exists(p):
                 _download(f"{TIGER}/{kind.upper()}/{f}", p, log)
+        if (n + 1) % 25 == 0:
+            log(f"  {n + 1} of {len(cs)} counties downloaded")
     for g in ("2024_Gaz_place_national.zip", "2024_Gaz_zcta_national.zip"):
-        p = os.path.join(raw_dir, g)
+        p = _gaz_path(raw_dir, g)
         if not os.path.exists(p):
             _download(f"{GAZ}/{g}", p, log)
     return cs
@@ -170,9 +203,9 @@ def build_places(state, raw_dir, out_dir, crs, bounds, log=print):
     from .regions import transformer
     fips = STATES[state][0]
     tf = transformer("EPSG:4269", crs)
-    cs = _gaz(os.path.join(raw_dir, "2024_Gaz_cousubs_national.zip"))
+    cs = _gaz(_gaz_path(raw_dir, "2024_Gaz_cousubs_national.zip"))
     cs = cs[cs["GEOID"].str.startswith(fips) & ~cs["NAME"].str.contains("not defined", case=False)]
-    pl = _gaz(os.path.join(raw_dir, "2024_Gaz_place_national.zip"))
+    pl = _gaz(_gaz_path(raw_dir, "2024_Gaz_place_national.zip"))
     pl = pl[pl["GEOID"].str.startswith(fips)]
     a = pd.DataFrame(dict(display=cs["NAME"].map(strip_lsad), kind="Municipality",
                           lat=cs["INTPTLAT"], lon=cs["INTPTLONG"]))
@@ -196,7 +229,7 @@ def build_places(state, raw_dir, out_dir, crs, bounds, log=print):
     P = P.loc[keep]
     P[["name", "display", "kind", "x", "y"]].reset_index(drop=True).to_parquet(os.path.join(out_dir, "places.parquet"))
     # ZIP codes (ZCTA internal points) within reach of the state
-    z = _gaz(os.path.join(raw_dir, "2024_Gaz_zcta_national.zip"))
+    z = _gaz(_gaz_path(raw_dir, "2024_Gaz_zcta_national.zip"))
     z["x"], z["y"] = tf.transform(z["INTPTLONG"].values, z["INTPTLAT"].values)
     x0, y0, x1, y1 = bounds
     m = (z["x"] > x0 - 5000) & (z["x"] < x1 + 5000) & (z["y"] > y0 - 5000) & (z["y"] < y1 + 5000)
@@ -220,6 +253,8 @@ def build_state(state, raw_dir, out_dir, log=print):
         named.append(nm)
         total += n
         bb.append(b)
+        if len(named) % 25 == 0:
+            log(f"  {len(named)} of {len(cs)} counties built")
     log(f"road pieces: {total} in {time.time() - t0:.0f}s")
     named = pd.concat(named, ignore_index=True)
     build_streets(named, out_dir, log)
@@ -227,7 +262,7 @@ def build_state(state, raw_dir, out_dir, log=print):
     bounds = (bb[:, 0].min(), bb[:, 1].min(), bb[:, 2].max(), bb[:, 3].max())
     build_places(state, raw_dir, out_dir, crs, bounds, log)
     meta = dict(region="us", state=state, label=label, crs=crs, export_crs=xcrs, export_units=xunits, export_name=xname,
-                coord_cols=["easting_ft", "northing_ft"] if xunits == "ftUS" else ["easting", "northing"],
+                coord_cols=["easting_ft", "northing_ft"] if xunits in ("ftUS", "ft") else ["easting", "northing"],
                 buildings=False, built=time.strftime("%Y-%m-%d %H:%M"),
                 attribution="Road, place and ZIP data: US Census Bureau TIGER/Line 2024 (public domain)")
     with open(os.path.join(out_dir, "meta.json"), "w") as f:

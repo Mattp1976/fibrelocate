@@ -258,6 +258,39 @@ def reference_points(R, bounds, mode, step=1.0):
     return pts
 
 
+def paired_fraction(X, lo=3.0, hi=22.0, n=1200):
+    """Share of base-map points with a parallel partner line 3-22 m away. Kerb-line base maps come in pairs
+    (both sides of the road, 6-20 m apart); centreline base maps (high-level designs) do not. Fitting centrelines to the kerb
+    model can lock onto one kerb, half a road-width out, so centreline drawings use the centreline model only."""
+    if len(X) < 60:
+        return 1.0
+    sel = X[np.linspace(0, len(X) - 1, min(n, len(X))).astype(int)]
+    tree = cKDTree(X)
+    paired = 0
+    for p in sel:
+        near = X[tree.query_ball_point(p, 2.5)]
+        if len(near) < 3:
+            continue
+        c = near - near.mean(0)
+        u = np.linalg.svd(c, full_matrices=False)[2][0]           # local direction
+        cand = X[tree.query_ball_point(p, hi)]
+        v = cand - p
+        dist = np.hypot(v[:, 0], v[:, 1])
+        perp = np.abs(v @ np.array([-u[1], u[0]]))
+        along = np.abs(v @ u)
+        if np.any((dist >= lo) & (perp >= 0.8 * dist) & (along < 0.6 * dist)):
+            paired += 1
+    return paired / len(sel)
+
+
+def _rotate_about(H, c, deg):
+    a = math.radians(deg)
+    R = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1.0]])
+    T1 = np.array([[1, 0, -c[0]], [0, 1, -c[1]], [0, 0, 1.0]])
+    T2 = np.array([[1, 0, c[0]], [0, 1, c[1]], [0, 0, 1.0]])
+    return T2 @ R @ T1 @ H
+
+
 def icp(P, H0, Q, tree, model="similarity", iters=45, schedule=(16, 12, 9, 7, 5, 4, 3.5, 3, 2.5), scale=None):
     H = H0.copy()
     probe = P[np.linspace(0, len(P) - 1, min(len(P), 50)).astype(int)]
@@ -350,15 +383,22 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     scales = scale_candidates(ir, R.region)
     best = None
     tried = 0
+    modes = ("casing", "centre")
+    pf = None
     for (cx, cy, sup, nl) in cands[:3]:
         progress("Locking the drawing to the roads")
         hyps = hough_anchor(R, obs, (cx, cy), scales)
         log.append(f"candidate area ({cx:.0f},{cy:.0f}) support={sup:.2f} labels={nl}: {len(hyps)} pose hypotheses")
+        if hyps and pf is None and len(ir.base_pts) >= 60:
+            pf = paired_fraction(apply(hyps[0]["H"], ir.base_pts))
+            if pf < 0.3:
+                modes = ("centre",)
+                log.append(f"base map drawn as centrelines (paired lines {pf:.0%}): fitting to road centrelines")
         for h in hyps[:4]:
             tried += 1
             bnds = frame_bounds(h["H"], ir.frame_w, ir.base_pts)
             res_modes = []
-            for mode in ("casing", "centre"):
+            for mode in modes:
                 Q = reference_points(R, bnds, mode)
                 if len(Q) < 50 or len(ir.base_pts) < 50:
                     continue
@@ -392,6 +432,17 @@ def georeference(R, ir, log=None, hints=None, progress=None):
             if inl_f >= best["inl"] - 0.02:
                 best.update(H=Hf, inl=inl_f, med=med_f, d=d_f, lc=label_consistency(R, obs, Hf))
                 held = True
+    # ICP can settle a degree or two off on sparse sheets: restart from small rotations and keep a clear winner
+    s_hold = held and ir.unit_m * ir.scale_hint
+    cpt = apply(best["H"], [np.mean(ir.frame_w, 0) if ir.frame_w is not None else ir.base_pts.mean(0)])[0]
+    import os as _os
+    for dpsi in (() if _os.environ.get("FL_NO_RESTART") else (-4, -2, 2, 4)):
+        Hm, inl_m, med_m, d_m = icp(ir.base_pts, _rotate_about(best["H"], cpt, dpsi), best["Q"], best["tree"],
+                                    scale=s_hold or None)
+        if inl_m > best["inl"] + 0.06:               # a clear winner only: sparse sheets have near-ties
+            lc_m = label_consistency(R, obs, Hm)
+            if lc_m >= best["lc"] - 0.1:
+                best.update(H=Hm, inl=inl_m, med=med_m, d=d_m, lc=lc_m)
     # projective refinement for scans (paper distortion, skewed scanning)
     model = "similarity"
     H_sim = best["H"].copy()

@@ -884,6 +884,535 @@
    ]
   }
  ],
+ "spans": [
+  {
+   "route": 0,
+   "type": "OH",
+   "from_id": "FDH27",
+   "to_id": "P0165",
+   "from_type": "CAB",
+   "to_type": "POLE",
+   "length_m": 14.37,
+   "written": "47'",
+   "fibres": 144,
+   "duct": null,
+   "labelled": true,
+   "callout": false,
+   "drawn": true,
+   "coords": [
+    [
+     173572.33,
+     220713.81
+    ],
+    [
+     173565.84,
+     220700.98
+    ]
+   ]
+  },
+  {
+   "route": 0,
+   "type": "OH",
+   "from_id": "P0165",
+   "to_id": "P0166",
+   "from_type": "POLE",
+   "to_type": "POLE",
+   "length_m": 47.67,
+   "written": "156'",
+   "fibres": 144,
+   "duct": null,
+   "labelled": true,
+   "callout": true,
+   "drawn": true,
+   "coords": [
+    [
+     173565.84,
+     220700.98
+    ],
+    [
+     173544.87,
+     220658.17
+    ]
+   ]
+  },
+  {
+   "route": 0,
+   "type": "OH",
+   "from_id": "P0166",
+   "to_id": "T110",
+   "from_type": "POLE",
+   "to_type": "DP",
+   "length_m": 21.38,
+   "written": "70'",
+   "fibres": 144,
+   "duct": null,
+   "labelled": true,
+   "callout": false,
+   "drawn": true,
+   "coords": [
+    [
+     173544.87,
+     220658.17
+    ],
+    [
+     173538.11,
+     220637.89
+    ]
+   ]
+  },
+  {
+   "route": 1,
+   "type": "OH",
+   "from_id": "FDH27",
+   "to_id": "P0167",
+   "from_type": "CAB",
+   "to_type": "POLE",
+   "length_m": 29.04,
+   "written": "95'",
+   "fibres": 144,
+   "duct": null,
+   "labelled": true,
+   "callout": false,
+   "drawn": true,
+   "coords": [
+    [
+     173572.33,
+     220713.81
+    ],
+    [
+     173600.71,
+     220719.96
+    ]
+   ]
+  },
+  {
+   "route": 1,
+   "type": "OH",
+   "from_id": "P0167",
+   "to_id": "T111",
+   "from_type": "POLE",
+   "to_type": "DP",
+   "length_m": 51.92,
+   "written": "170'",
+   "fibres": 144,
+   "duct": null,
+   "labelled": true,
+   "callout": true,
+   "drawn": true,
+   "coords": [
+    [
+     173600.71,
+     220719.96
+    ],
+    [
+     173647.05,
+     220696.56
+    ]
+   ]
+  },
+  {
+   "route": 1,
+   "type": "OH",
+   "from_id": "T111",
+   "to_id": "P0168",
+   "from_type": "DP",
+   "to_type": "POLE",
+   "length_m": 51.92,
+   "written": "170'",
+   "fibres": 144,
+   "duct": null,
+   "labelled": true,
+   "callout": false,
+   "drawn": true,
+   "coords": [
+    [
+     173647.05,
+     220696.56
+    ],
+    [
+     173693.39,
+     220673.16
+    ]
+   ]
+  },
+  {
+   "route": 2,
+   "type": "OH",
+   "from_id": "FDH27",
+   "to_id": "P0169",
+   "from_type": "CAB",
+   "to_type": "POLE",
+   "length_m": 34.47,
+   "written": "113'",
+   "fibres": 144,
+   "duct": null,
+   "labelled": true,
+   "callout": true,
+   "drawn": true,
+   "coords": [
+    [
+     173572.33,
+     220713.81
+    ],
+    [
+     173576.5,
+     220748.03
+    ]
+   ]
+  },
+  {
+   "route": 3,
+   "type": "OH",
+   "from_id": "T110",
+   "to_id": "P0170",
+   "from_type": "DP",
+   "to_type": "POLE",
+   "length_m": 22.08,
+   "written": "72'",
+   "fibres": 48,
+   "duct": null,
+   "labelled": true,
+   "callout": false,
+   "drawn": true,
+   "coords": [
+    [
+     173538.11,
+     220637.89
+    ],
+    [
+     173532.99,
+     220616.42
+    ]
+   ]
+  },
+  {
+   "route": 3,
+   "type": "OH",
+   "from_id": "P0170",
+   "to_id": "T112",
+   "from_type": "POLE",
+   "to_type": "DP",
+   "length_m": 51.54,
+   "written": "169'",
+   "fibres": 48,
+   "duct": null,
+   "labelled": true,
+   "callout": true,
+   "drawn": true,
+   "coords": [
+    [
+     173532.99,
+     220616.42
+    ],
+    [
+     173527.93,
+     220565.13
+    ]
+   ]
+  },
+  {
+   "route": 3,
+   "type": "OH",
+   "from_id": "T112",
+   "to_id": "P0171",
+   "from_type": "DP",
+   "to_type": "POLE",
+   "length_m": 25.62,
+   "written": "84'",
+   "fibres": 48,
+   "duct": null,
+   "labelled": true,
+   "callout": false,
+   "drawn": true,
+   "coords": [
+    [
+     173527.93,
+     220565.13
+    ],
+    [
+     173526.61,
+     220539.55
+    ]
+   ]
+  },
+  {
+   "route": 4,
+   "type": "UG",
+   "from_id": "T110",
+   "to_id": "HH1017",
+   "from_type": "DP",
+   "to_type": "CH",
+   "length_m": 69.04,
+   "written": "227'",
+   "fibres": 48,
+   "duct": "1-1.25\" HDPE",
+   "labelled": true,
+   "callout": true,
+   "drawn": true,
+   "coords": [
+    [
+     173538.11,
+     220637.89
+    ],
+    [
+     173521.28,
+     220632.57
+    ],
+    [
+     173519.03,
+     220634.55
+    ],
+    [
+     173516.77,
+     220636.52
+    ],
+    [
+     173514.52,
+     220638.5
+    ],
+    [
+     173512.26,
+     220640.48
+    ],
+    [
+     173510.0,
+     220642.45
+    ],
+    [
+     173507.75,
+     220644.43
+    ],
+    [
+     173505.49,
+     220646.41
+    ],
+    [
+     173503.23,
+     220648.39
+    ],
+    [
+     173500.98,
+     220650.36
+    ],
+    [
+     173498.72,
+     220652.34
+    ],
+    [
+     173496.46,
+     220654.32
+    ],
+    [
+     173494.21,
+     220656.29
+    ],
+    [
+     173491.95,
+     220658.27
+    ],
+    [
+     173489.7,
+     220660.25
+    ],
+    [
+     173487.44,
+     220662.23
+    ],
+    [
+     173485.18,
+     220664.2
+    ],
+    [
+     173482.93,
+     220666.18
+    ],
+    [
+     173482.63,
+     220666.44
+    ]
+   ]
+  },
+  {
+   "route": 5,
+   "type": "UG",
+   "from_id": "T110",
+   "to_id": "HH1018",
+   "from_type": "DP",
+   "to_type": "CH",
+   "length_m": 62.32,
+   "written": "204'",
+   "fibres": 48,
+   "duct": "1-1.25\" HDPE",
+   "labelled": true,
+   "callout": true,
+   "drawn": true,
+   "coords": [
+    [
+     173538.11,
+     220637.89
+    ],
+    [
+     173539.52,
+     220635.57
+    ],
+    [
+     173541.85,
+     220633.68
+    ],
+    [
+     173544.18,
+     220631.78
+    ],
+    [
+     173546.5,
+     220629.89
+    ],
+    [
+     173548.83,
+     220628.0
+    ],
+    [
+     173551.16,
+     220626.1
+    ],
+    [
+     173553.48,
+     220624.21
+    ],
+    [
+     173555.81,
+     220622.32
+    ],
+    [
+     173558.14,
+     220620.42
+    ],
+    [
+     173560.47,
+     220618.53
+    ],
+    [
+     173562.79,
+     220616.64
+    ],
+    [
+     173565.12,
+     220614.74
+    ],
+    [
+     173567.45,
+     220612.85
+    ],
+    [
+     173569.77,
+     220610.96
+    ],
+    [
+     173572.1,
+     220609.06
+    ],
+    [
+     173574.43,
+     220607.17
+    ],
+    [
+     173576.76,
+     220605.28
+    ],
+    [
+     173579.08,
+     220603.38
+    ],
+    [
+     173581.41,
+     220601.49
+    ],
+    [
+     173583.74,
+     220599.6
+    ],
+    [
+     173585.76,
+     220597.96
+    ]
+   ]
+  },
+  {
+   "route": 6,
+   "type": "OH",
+   "from_id": "P0171",
+   "to_id": "P0172",
+   "from_type": "POLE",
+   "to_type": "POLE",
+   "length_m": 14.89,
+   "written": "49'",
+   "fibres": 48,
+   "duct": null,
+   "labelled": true,
+   "callout": true,
+   "drawn": true,
+   "coords": [
+    [
+     173526.61,
+     220539.55
+    ],
+    [
+     173525.84,
+     220524.68
+    ]
+   ]
+  },
+  {
+   "route": 7,
+   "type": "OH",
+   "from_id": "P0172",
+   "to_id": "P0173",
+   "from_type": "POLE",
+   "to_type": "POLE",
+   "length_m": 34.62,
+   "written": "114'",
+   "fibres": 24,
+   "duct": null,
+   "labelled": true,
+   "callout": true,
+   "drawn": true,
+   "coords": [
+    [
+     173525.84,
+     220524.68
+    ],
+    [
+     173492.51,
+     220515.29
+    ]
+   ]
+  },
+  {
+   "route": 8,
+   "type": "OH",
+   "from_id": "P0174",
+   "to_id": "P0175",
+   "from_type": "POLE",
+   "to_type": "POLE",
+   "length_m": 35.4,
+   "written": "116'",
+   "fibres": 24,
+   "duct": null,
+   "labelled": true,
+   "callout": true,
+   "drawn": true,
+   "coords": [
+    [
+     173429.87,
+     220574.32
+    ],
+    [
+     173442.3,
+     220607.47
+    ]
+   ]
+  }
+ ],
  "frame_dcs": [
   [
    10.0,
