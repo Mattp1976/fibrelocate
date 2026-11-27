@@ -1,0 +1,17 @@
+numpy
+scipy
+pandas
+geopandas
+pyogrio
+pyarrow
+shapely>=2.0
+pyproj
+rapidfuzz
+opencv-python-headless
+scikit-image
+pytesseract
+pymupdf
+ezdxf
+fastapi
+uvicorn[standard]
+python-multipart

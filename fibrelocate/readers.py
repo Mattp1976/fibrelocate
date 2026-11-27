@@ -1,0 +1,604 @@
+"""Sheet readers: PDF (vector), raster scans (JPG/PNG/TIF) and CAD (DXF) -> one common
+intermediate representation (SheetIR) that the locator works on.
+
+Working coordinates "W": right-handed, y up. For rasters W = (u, -v) in pixels; for
+DXF W = drawing units. A_w2dcs maps W to the drawing's native coordinates (sheet mm
+for PDFs, pixels for scans, drawing units for DXF) so results can be reported there.
+"""
+from __future__ import annotations
+
+import math
+import re
+import time
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+import pytesseract
+from scipy.spatial import cKDTree
+
+from . import vision
+
+
+@dataclass
+class Text:
+    text: str
+    cx: float
+    cy: float
+    angle: float          # radians, CCW, in W (y-up); undirected for labels
+    size: float           # text height (working units: px or drawing units)
+    length: float
+    x0: float = 0.0
+    y0: float = 0.0
+    x1: float = 0.0
+    y1: float = 0.0
+    conf: float = 100.0
+    source: str = "pdf"
+    layer: str = ""
+
+
+@dataclass
+class SheetIR:
+    kind: str
+    A_w2dcs: np.ndarray
+    dcs: str
+    map_texts: list
+    panel_texts: list
+    title_lines: list
+    legend: list
+    symbols: list           # dict(type, x, y (W), score, ...)
+    routes: list            # dict(type, coords (W))
+    base_pts: np.ndarray    # (N,2) in W
+    frame_w: np.ndarray | None
+    unit_m: float | None    # metres per W unit at 1:1 (e.g. px -> mm on paper), None if unknown
+    scale_hint: int | None
+    is_schematic: bool
+    gray: bool = False
+    notes: list = field(default_factory=list)
+    timings: dict = field(default_factory=dict)
+    image: np.ndarray | None = None
+    preview: np.ndarray | None = None        # RGB preview of the sheet for the UI
+    A_prev2w: np.ndarray | None = None       # preview pixel -> W
+    page: int = 0
+    n_pages: int = 1
+
+
+SCALE_RE = re.compile(r"(?<![\d/.])1\s*:\s*(\d{3,6})(?![\d/])")
+STD_SCALES = (200, 250, 500, 1000, 1250, 2000, 2500, 5000, 10000)
+ID_RE = re.compile(r"\b([A-Z]{1,4})[- ]?(\d{2,5})\b")
+
+
+def _title_info(panel_texts):
+    lines = [t.text for t in panel_texts]
+    scale = None
+    for s in sorted(lines, key=lambda x: 0 if ("SCALE" in x.upper() or "@" in x) else 1):
+        m = SCALE_RE.search(s)
+        if m and 100 <= int(m.group(1)) <= 100000:
+            scale = int(m.group(1))
+            break
+    if scale is None:                      # OCR often reads "1:1250" as "11250" / "111250"
+        for s in lines:
+            if "SCALE" in s.upper() or "@" in s:
+                for run in re.findall(r"\d{4,7}", s.replace(" ", "")):
+                    hit = [v for v in sorted(STD_SCALES, key=lambda v: -len(str(v))) if run.endswith(str(v)) and len(run) > len(str(v))]
+                    if hit:
+                        scale = hit[0]
+                        break
+            if scale:
+                break
+    joined = " ".join(lines).upper()
+    schem = ("SCHEMATIC" in joined) or ("NOT TO SCALE" in joined) or ("N.T.S" in joined)
+    return lines, scale, schem
+
+
+# ---------------------------------------------------------------------------
+# OCR for rasters
+# ---------------------------------------------------------------------------
+def _clean(s):
+    s = re.sub(r"[^A-Za-z0-9 '/&().:-]", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def ocr_panel(img, quad, px_mm):
+    """OCR the legend / title panel. The panel is rectified (scans are skewed), read in two
+    whole-panel passes, then row by row between the title block's ruled lines, because
+    Tesseract's layout analysis sometimes drops short rows. Returns Text list (original pixel coords)."""
+    if quad is None:
+        return []
+    q = np.asarray(quad, np.float32)
+    Wp = int(round(max(np.hypot(*(q[1] - q[0])), np.hypot(*(q[2] - q[3])))))
+    Hp = int(round(max(np.hypot(*(q[3] - q[0])), np.hypot(*(q[2] - q[1])))))
+    f = max(1.0, 11.0 / px_mm)                       # aim for ~11 px/mm for tesseract
+    Wr, Hr = int(Wp * f), int(Hp * f)
+    dst = np.array([[0, 0], [Wr, 0], [Wr, Hr], [0, Hr]], np.float32)
+    M = cv2.getPerspectiveTransform(q, dst)
+    Mi = np.linalg.inv(M)
+    crop = cv2.warpPerspective(cv2.cvtColor(img, cv2.COLOR_RGB2GRAY), M, (Wr, Hr), flags=cv2.INTER_CUBIC, borderValue=255)
+
+    def back(x, y):
+        p = Mi @ np.array([x, y, 1.0])
+        return p[0] / p[2], p[1] / p[2]
+    words = []
+
+    def add_words(d, dx=0, dy=0):
+        for i in range(len(d["text"])):
+            t = d["text"][i].strip()
+            if not t or float(d["conf"][i]) <= 20:
+                continue
+            w = (t, d["left"][i] + dx, d["top"][i] + dy, d["width"][i], d["height"][i], float(d["conf"][i]))
+            if not any(t == q_[0] and abs(w[1] - q_[1]) < 0.5 * q_[4] and abs(w[2] - q_[2]) < 0.5 * q_[4] for q_ in words):
+                words.append(w)
+    for cfg in ("--psm 11", "--psm 6"):
+        add_words(pytesseract.image_to_data(crop, config=cfg, output_type=pytesseract.Output.DICT))
+    # row-by-row reading between ruled lines (title blocks are tables)
+    paper = float(np.median(crop))
+    bw = (crop < min(205.0, 0.85 * paper)).astype(np.uint8)          # thin grey rules survive scanning blur
+    bw = cv2.dilate(bw, np.ones((3, 1), np.uint8))                      # tolerate a pixel of residual skew
+    cov = cv2.morphologyEx(bw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, Wr // 3), 1))).sum(1)
+    rules = np.where(cov > 0.5 * Wr)[0]
+    ys = []
+    for y in rules:
+        if not ys or y - ys[-1][-1] > 3:
+            ys.append([y])
+        else:
+            ys[-1].append(y)
+    ys = [int(np.mean(g)) for g in ys]
+    for a, b in zip(ys[:-1], ys[1:]):
+        hmm = (b - a) / (px_mm * f)
+        if 3.0 <= hmm <= 25.0:
+            strip = crop[a + 3:b - 2, 4:Wr - 4]
+            if strip.size:
+                add_words(pytesseract.image_to_data(strip, config="--psm 7", output_type=pytesseract.Output.DICT), 4, a + 3)
+    # group words into lines: walk left-to-right, attach to a line whose right end is close
+    words.sort(key=lambda w: w[1])
+    lines = []
+    for w in words:
+        cyw = w[2] + w[4] / 2
+        best = None
+        for L in lines:
+            hh = max(L["h"], w[4])
+            if abs(L["cy"] - cyw) < 0.55 * hh and -0.4 * hh <= w[1] - L["x1"] < 2.6 * hh:
+                best = L
+                break
+        if best is None:
+            lines.append(dict(words=[w], cy=cyw, x1=w[1] + w[3], h=w[4]))
+        else:
+            best["words"].append(w)
+            best["x1"] = max(best["x1"], w[1] + w[3])
+            best["cy"] = np.mean([q_[2] + q_[4] / 2 for q_ in best["words"]])
+            best["h"] = max(best["h"], w[4])
+    out = []
+    seen = set()
+    for L in lines:
+        ws = sorted(L["words"], key=lambda w: w[1])
+        # drop leading tokens that are legend symbols misread as characters: short, and set apart from the label
+        while len(ws) > 1 and len(ws[0][0]) <= 3 and (ws[1][1] - (ws[0][1] + ws[0][3])) > 1.3 * max(ws[1][4], 1):
+            ws = ws[1:]
+        while len(ws) > 1 and sum(ch.isalnum() for ch in ws[0][0]) < 2 and not ws[0][0].startswith("("):
+            ws = ws[1:]
+        s_ = _clean(" ".join(w[0] for w in ws))
+        key = (s_, int(L["cy"] // max(L["h"], 1)))
+        if not s_ or key in seen:
+            continue
+        seen.add(key)
+        rx0, rx1 = ws[0][1], ws[-1][1] + ws[-1][3]
+        ry0, ry1 = min(w[2] for w in ws), max(w[2] + w[4] for w in ws)
+        c = np.array([back(x, y) for x, y in ((rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1))])
+        lx0, ly0 = c.min(0)
+        lx1, ly1 = c.max(0)
+        x0l, _ = back(rx0, (ry0 + ry1) / 2)
+        out.append(Text(s_, (lx0 + lx1) / 2, (ly0 + ly1) / 2, 0.0, (ry1 - ry0) / f, (rx1 - rx0) / f, x0l, ly0, lx1, ly1,
+                        float(np.mean([w[5] for w in ws])), "ocr"))
+    return out
+
+
+def spot_text(gray, region_mask, px_mm, exclude_mask=None):
+    """Find rotated text lines in the map frame and OCR them in one batched tesseract call."""
+    thr = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 25, 22)
+    thr[region_mask == 0] = 0
+    if exclude_mask is not None:
+        thr[exclude_mask > 0] = 0
+    n, lab, stats, cent = cv2.connectedComponentsWithStats(thr, 8)
+    W, H, A = stats[:, 2], stats[:, 3], stats[:, 4]
+    size = np.maximum(W, H).astype(float)
+    lo, hi = 0.55 * px_mm, 3.6 * px_mm
+    cand = np.where((size >= lo) & (size <= hi) & (A >= 4) & (A <= 0.75 * size * size))[0]
+    cand = cand[cand != 0]
+    if len(cand) < 3:
+        return []
+    P = cent[cand]
+    S = size[cand]
+    parent = np.arange(len(cand))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+    tree = cKDTree(P)
+    for i, j in tree.query_pairs(r=1.35 * hi):
+        d = np.hypot(*(P[i] - P[j]))
+        m = max(S[i], S[j])
+        if d < 1.25 * m and 0.4 < S[i] / S[j] < 2.5:
+            parent[find(i)] = find(j)
+    groups = {}
+    for i in range(len(cand)):
+        groups.setdefault(find(i), []).append(i)
+    glist = []
+    for g in groups.values():
+        if len(g) < 3:
+            continue
+        pts = P[g]
+        c = pts.mean(0)
+        if len(g) >= 3:
+            u, s_, vt = np.linalg.svd(pts - c)
+            ax = vt[0]
+        if ax[0] < 0:
+            ax = -ax
+        ang = math.atan2(ax[1], ax[0])        # image coords (y down)
+        nrm = np.array([-ax[1], ax[0]])
+        # extents from member bounding boxes
+        corners = []
+        for i in g:
+            x, y, w, h = stats[cand[i], :4]
+            corners += [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+        corners = np.array(corners, float) - c
+        a_ext = corners @ ax
+        n_ext = corners @ nrm
+        glist.append(dict(c=c, ang=ang, ax=ax, along=(a_ext.min(), a_ext.max()), across=(n_ext.min(), n_ext.max()),
+                          h=float(np.median(S[g])), n=len(g)))
+    # merge collinear groups (word gaps)
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(glist)):
+            for j in range(i + 1, len(glist)):
+                a, b = glist[i], glist[j]
+                if abs(math.sin(a["ang"] - b["ang"])) > 0.17:
+                    continue
+                d = b["c"] - a["c"]
+                off = abs(d @ np.array([-a["ax"][1], a["ax"][0]]))
+                gap = abs(d @ a["ax"]) - (a["along"][1] - a["along"][0]) / 2 - (b["along"][1] - b["along"][0]) / 2
+                hm = max(a["h"], b["h"])
+                if off < 0.6 * hm and gap < 1.6 * hm:
+                    # merge b into a
+                    pts = []
+                    for gg in (a, b):
+                        for e in gg["along"]:
+                            pts.append(gg["c"] + gg["ax"] * e)
+                    pts = np.array(pts)
+                    c = pts.mean(0)
+                    ax = a["ax"]
+                    al = (pts - c) @ ax
+                    across = (min(a["across"][0], b["across"][0]), max(a["across"][1], b["across"][1]))
+                    glist[i] = dict(c=c, ang=a["ang"], ax=ax, along=(al.min(), al.max()), across=across, h=hm, n=a["n"] + b["n"])
+                    glist.pop(j)
+                    merged = True
+                    break
+            if merged:
+                break
+    if not glist:
+        return []
+    # batch OCR: deskew each group, normalise height, stack both orientations
+    target_h = 34
+    tiles, meta = [], []
+    for gi, g in enumerate(glist):
+        L = g["along"][1] - g["along"][0]
+        Hh = g["across"][1] - g["across"][0]
+        if L < 1.5 * g["h"]:
+            continue
+        M = cv2.getRotationMatrix2D((float(g["c"][0]), float(g["c"][1])), math.degrees(g["ang"]), 1.0)
+        wpad, hpad = L + 1.2 * g["h"], Hh + 0.9 * g["h"]
+        M[0, 2] += wpad / 2 - g["c"][0]
+        M[1, 2] += hpad / 2 - g["c"][1]
+        crop = cv2.warpAffine(gray, M, (int(wpad), int(hpad)), flags=cv2.INTER_CUBIC, borderValue=255)
+        f = target_h / max(hpad, 1)
+        crop = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+        for flip in (0, 1):
+            t = crop if flip == 0 else cv2.rotate(crop, cv2.ROTATE_180)
+            tiles.append(t)
+            meta.append((gi, flip))
+    if not tiles:
+        return []
+    gap = 26
+    Wc = max(t.shape[1] for t in tiles) + 40
+    Hc = sum(t.shape[0] + gap for t in tiles) + gap
+    canvas = np.full((Hc, Wc), 255, np.uint8)
+    spans = []
+    y = gap
+    for t in tiles:
+        canvas[y:y + t.shape[0], 20:20 + t.shape[1]] = t
+        spans.append((y, y + t.shape[0]))
+        y += t.shape[0] + gap
+    d = pytesseract.image_to_data(canvas, config="--psm 6", output_type=pytesseract.Output.DICT)
+    res = {}
+    starts = np.array([s[0] for s in spans])
+    for i in range(len(d["text"])):
+        w = d["text"][i].strip()
+        if not w:
+            continue
+        cyw = d["top"][i] + d["height"][i] / 2
+        k = int(np.searchsorted(starts, cyw, side="right") - 1)
+        if k < 0 or not (spans[k][0] - 4 <= cyw <= spans[k][1] + 4):
+            continue
+        res.setdefault(k, []).append((d["left"][i], w, float(d["conf"][i])))
+    out = []
+    for gi, g in enumerate(glist):
+        best = None
+        for k, (gj, flip) in enumerate(meta):
+            if gj != gi or k not in res:
+                continue
+            ws = sorted(res[k])
+            s = _clean(" ".join(w for _, w, _ in ws))
+            conf = float(np.mean([c for _, _, c in ws]))
+            alpha = sum(ch.isalpha() for ch in s)
+            score = conf + 2 * alpha
+            if s and (best is None or score > best[0]):
+                best = (score, s, conf)
+        if best is None:
+            continue
+        ang_w = -g["ang"]                       # y-up
+        L = g["along"][1] - g["along"][0]
+        out.append(Text(best[1], float(g["c"][0]), float(g["c"][1]), ang_w, g["h"], L,
+                        conf=best[2], source="ocr"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# PDF / raster -> IR
+# ---------------------------------------------------------------------------
+def _text_rect_mask(shape, texts, pad):
+    m = np.zeros(shape[:2], np.uint8)
+    for t in texts:
+        a = -t.angle                            # back to image coords
+        u = np.array([math.cos(a), math.sin(a)])
+        v = np.array([-u[1], u[0]])
+        c = np.array([t.cx, t.cy])
+        hl, hh = t.length / 2 + pad, t.size * 0.6 + pad
+        poly = np.array([c - u * hl - v * hh, c + u * hl - v * hh, c + u * hl + v * hh, c - u * hl + v * hh], np.int32)
+        cv2.fillConvexPoly(m, poly, 1)
+    return m
+
+
+def _inside(quad, x, y):
+    return quad is not None and cv2.pointPolygonTest(quad.reshape(-1, 1, 2), (float(x), float(y)), False) >= 0
+
+
+def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, timings):
+    t0 = time.time()
+    img_wb, paper = vision.white_balance(img)
+    frame, panel = vision.find_frame_panel(img)
+    fmask = vision.quad_mask(img.shape, frame, shrink_px=int(1.0 * px_mm))
+    lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB).astype(np.float32)
+    chroma = np.hypot(lab[:, :, 1] - 128, lab[:, :, 2] - 128)
+    gray_mode = bool(np.percentile(chroma[::7, ::7], 99.5) < 6)
+    timings["frame"] = time.time() - t0
+    t0 = time.time()
+    if have_text_layer:
+        panel_texts = [t for t in texts_all if _inside(panel, t.cx, t.cy)]
+        map_texts = [t for t in texts_all if _inside(frame, t.cx, t.cy) or frame is None]
+    else:
+        panel_texts = ocr_panel(img, panel, px_mm)
+        gray = cv2.cvtColor(img_wb, cv2.COLOR_RGB2GRAY)
+        map_texts = spot_text(gray, fmask, px_mm)
+    timings["text"] = time.time() - t0
+    t0 = time.time()
+    title_lines, scale, schem = _title_info(panel_texts)
+    legend = vision.parse_legend(img_wb, panel, panel_texts, px_mm)
+    symbols = vision.detect_symbols(img_wb, fmask, legend, px_mm, gray_mode=gray_mode)
+    timings["symbols"] = time.time() - t0
+    t0 = time.time()
+    routes = vision.extract_routes(img_wb, fmask, legend, symbols, px_mm, gray_mode=gray_mode)
+    excl = _text_rect_mask(img.shape, map_texts, pad=0.4 * px_mm)
+    for d in symbols:
+        cv2.circle(excl, (int(d["u"]), int(d["v"])), int(d["size"] * 0.75), 1, -1)
+    lab_wb = cv2.cvtColor(img_wb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    for e in legend:
+        if e.kind == "line" and e.chromatic and not gray_mode:
+            ev = vision.colour_evidence(lab_wb, e.colour, de_max=45) > 0.3
+            excl |= cv2.dilate(ev.astype(np.uint8), np.ones((5, 5), np.uint8))
+    base = vision.base_linework(img_wb, fmask, excl, px_mm)
+    timings["routes_linework"] = time.time() - t0
+
+    def toW(u, v):
+        return np.c_[np.asarray(u, float), -np.asarray(v, float)]
+    for t in map_texts + panel_texts:
+        t.cy_img = t.cy
+    syms = [dict(type=d["type"], x=d["u"], y=-d["v"], score=d["score"], size=d["size"]) for d in symbols]
+    rts = [dict(type=r["type"], coords=toW(r["pix"][:, 0], r["pix"][:, 1])) for r in routes]
+    base_w = toW(base[:, 0], base[:, 1]) if len(base) else np.zeros((0, 2))
+    frame_w = toW(frame[:, 0], frame[:, 1]) if frame is not None else None
+    # texts to W (keep pixel copies for neighbourhood lookups)
+    for t in map_texts + panel_texts:
+        t.u, t.v = t.cx, t.cy
+        t.cx, t.cy = t.cx, -t.cy
+    ir = SheetIR(kind=kind, A_w2dcs=A_w2dcs, dcs=dcs, map_texts=map_texts, panel_texts=panel_texts,
+                 title_lines=title_lines, legend=legend, symbols=syms, routes=rts, base_pts=base_w, frame_w=frame_w,
+                 unit_m=1.0 / px_mm / 1000.0, scale_hint=scale, is_schematic=schem, gray=gray_mode, timings=timings,
+                 image=img)
+    if gray_mode:
+        ir.notes.append("Greyscale image: symbols matched on shape only; cable routes not separable by colour.")
+    if not legend:
+        ir.notes.append("No legend found on the sheet.")
+    return ir
+
+
+def pdf_page_count(path):
+    import pymupdf as fitz
+    return len(fitz.open(path))
+
+
+def make_preview(ir, max_w=1800):
+    """Downscaled preview image + preview-pixel -> W mapping (rasters: W = (u, -v))."""
+    if ir.image is None:
+        return ir
+    h, w = ir.image.shape[:2]
+    k = min(1.0, max_w / w)
+    ir.preview = cv2.resize(ir.image, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if k < 1 else ir.image.copy()
+    ir.A_prev2w = np.array([[1 / k, 0, 0], [0, -1 / k, 0], [0, 0, 1.0]])
+    return ir
+
+
+def read_pdf(path, dpi=200, page_no=0):
+    import pymupdf as fitz
+    timings = {}
+    t0 = time.time()
+    doc = fitz.open(path)
+    page = doc[page_no]
+    pix = page.get_pixmap(dpi=dpi, alpha=False)
+    img = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, pix.n)[:, :, :3].copy()
+    f = pix.w / page.rect.width                 # px per pt
+    px_mm = f * 72 / 25.4
+    texts = []
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            s = "".join(sp["text"] for sp in l["spans"]).strip()
+            if not s:
+                continue
+            x0, y0, x1, y1 = [v * f for v in l["bbox"]]
+            dx, dy = l["dir"]
+            ang = math.atan2(-dy, dx)
+            size = max(sp["size"] for sp in l["spans"]) * f * 0.75
+            c, s_ = abs(dx), abs(dy)
+            w, h = x1 - x0, y1 - y0
+            L = (w - size * s_) / max(c, 1e-3) if c >= s_ else (h - size * c) / max(s_, 1e-3)
+            texts.append(Text(s, (x0 + x1) / 2, (y0 + y1) / 2, ang, size, max(L, size), x0, y0, x1, y1, 100.0, "pdf"))
+    timings["load"] = time.time() - t0
+    H_mm = page.rect.height / 72 * 25.4
+    A = np.array([[1 / px_mm, 0, 0], [0, 1 / px_mm, H_mm], [0, 0, 1.0]])   # W(px, y-up) -> sheet mm
+    ir = _raster_common(img, texts, px_mm, "pdf", A, "sheet_mm", True, timings)
+    ir.page, ir.n_pages = page_no, len(doc)
+    return make_preview(ir)
+
+
+def read_raster(path, assume_sheet_mm=420.0):
+    timings = {}
+    t0 = time.time()
+    im = cv2.imread(path, cv2.IMREAD_COLOR)
+    img = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+    px_mm = max(img.shape[:2]) / assume_sheet_mm      # assumption: A-series landscape sheet (A3)
+    timings["load"] = time.time() - t0
+    A = np.array([[1, 0, 0], [0, -1, 0], [0, 0, 1.0]])   # W -> pixel
+    ir = _raster_common(img, [], px_mm, "raster", A, "pixel", False, timings)
+    ir.notes.append(f"Paper size assumed A3 for scale ({px_mm:.1f} px/mm); refined during registration.")
+    return make_preview(ir)
+
+
+# ---------------------------------------------------------------------------
+# DXF -> IR
+# ---------------------------------------------------------------------------
+NET_WORDS = ("FTTP", "FTTH", "FIBRE", "FIBER", "NET", "DUCT", "CABLE", "TELECOM", "OSP", "_OH", "OH_", "_UG", "UG_")
+OH_WORDS = ("_OH", "OH_", "AERIAL", "OVERHEAD")
+
+
+def read_dxf(path):
+    import ezdxf
+    timings = {}
+    t0 = time.time()
+    doc = ezdxf.readfile(path)
+    msp = doc.modelspace()
+    units = doc.header.get("$INSUNITS", 0)
+    unit_m = {6: 1.0, 4: 0.001, 5: 0.01, 1: 0.0254, 2: 0.3048}.get(units)
+    texts, symbols, routes, base, render = [], [], [], [], []
+    for e in msp:
+        t = e.dxftype()
+        layer = e.dxf.layer.upper()
+        if t == "TEXT":
+            try:
+                align, p1, p2 = e.get_placement()
+            except Exception:
+                p1 = e.dxf.insert
+            s = e.dxf.text
+            h = e.dxf.height
+            texts.append(Text(s, p1.x, p1.y, math.radians(e.dxf.get("rotation", 0.0)), h, 0.6 * h * len(s),
+                              source="dxf", layer=layer))
+        elif t == "MTEXT":
+            p = e.dxf.insert
+            s = e.plain_text()
+            h = e.dxf.char_height
+            texts.append(Text(s, p.x, p.y, math.radians(e.dxf.get("rotation", 0.0)), h, 0.6 * h * len(s), source="dxf", layer=layer))
+        elif t == "INSERT":
+            name = e.dxf.name
+            typ = vision.classify_label(re.sub(r"[_\-]+", " ", name), "point") or vision.classify_label(layer.replace("_", " "), "point")
+            if typ:
+                symbols.append(dict(type=typ, x=e.dxf.insert.x, y=e.dxf.insert.y, score=1.0, block=name, size=0))
+        elif t in ("LWPOLYLINE", "LINE", "POLYLINE"):
+            if t == "LWPOLYLINE":
+                pts = np.array([(p[0], p[1]) for p in e.get_points("xy")], float)
+                if e.closed and len(pts) > 2:
+                    pts = np.vstack([pts, pts[:1]])
+            elif t == "LINE":
+                pts = np.array([[e.dxf.start.x, e.dxf.start.y], [e.dxf.end.x, e.dxf.end.y]])
+            else:
+                pts = np.array([(v.dxf.location.x, v.dxf.location.y) for v in e.vertices], float)
+            if len(pts) < 2:
+                continue
+            if any(w in layer for w in NET_WORDS):
+                routes.append(dict(type="OH" if any(w in layer for w in OH_WORDS) else "UG", coords=pts))
+            else:
+                base.append(pts)
+            render.append((("net_oh" if any(w in layer for w in OH_WORDS) else "net") if any(w in layer for w in NET_WORDS) else "base", pts))
+    # sample base linework every 1 unit
+    pts_all = []
+    for p in base:
+        seg = np.diff(p, axis=0)
+        sl = np.hypot(seg[:, 0], seg[:, 1])
+        for a, d, l in zip(p[:-1], seg, sl):
+            k = max(1, int(l / 1.0))
+            tt = np.linspace(0, 1, k, endpoint=False)
+            pts_all.append(a + d * tt[:, None])
+    bp = np.vstack(pts_all) if pts_all else np.zeros((0, 2))
+    rng = np.random.default_rng(0)
+    if len(bp) > 14000:
+        bp = bp[rng.choice(len(bp), 14000, replace=False)]
+    title = [t for t in texts if ":" in t.text and t.text.split(":")[0].strip().upper() in
+             ("CLIENT", "PROJECT", "LOCATION", "AREA", "TITLE", "DRAWING NO", "UNITS", "DATE", "SITE", "TOWN")]
+    maptexts = [t for t in texts if t not in title]
+    lines, scale, schem = _title_info(title)
+    timings["load"] = time.time() - t0
+    ir = SheetIR(kind="dxf", A_w2dcs=np.eye(3), dcs="dxf_units", map_texts=maptexts, panel_texts=title,
+                 title_lines=lines, legend=[], symbols=symbols, routes=routes, base_pts=bp,
+                 frame_w=None, unit_m=unit_m, scale_hint=None, is_schematic=False, timings=timings)
+    if unit_m is None:
+        ir.notes.append("DXF units not declared; scale searched.")
+    _dxf_preview(ir, render, symbols, texts)
+    return ir
+
+
+def _dxf_preview(ir, render, symbols, texts, max_px=1800):
+    allp = np.vstack([p for _, p in render]) if render else np.zeros((0, 2))
+    if len(allp) == 0:
+        return
+    lo, hi = np.percentile(allp, 0.5, axis=0), np.percentile(allp, 99.5, axis=0)
+    span = max(hi - lo)
+    r = span / max_px
+    W, H = int((hi[0] - lo[0]) / r) + 40, int((hi[1] - lo[1]) / r) + 40
+    img = np.full((H, W, 3), 255, np.uint8)
+    A = np.array([[r, 0, lo[0] - 20 * r], [0, -r, hi[1] + 20 * r], [0, 0, 1.0]])     # preview px -> W
+    Ai = np.linalg.inv(A)
+
+    def px(p):
+        q = np.c_[p, np.ones(len(p))] @ Ai.T
+        return q[:, :2].astype(np.int32)
+    col = {"base": (120, 120, 120), "net": (220, 40, 40), "net_oh": (40, 80, 220)}
+    for kind, p in render:
+        cv2.polylines(img, [px(p)], False, col[kind], 2 if kind != "base" else 1, cv2.LINE_AA)
+    for s_ in symbols:
+        c = px(np.array([[s_["x"], s_["y"]]]))[0]
+        cv2.circle(img, tuple(int(v) for v in c), 5, (200, 0, 120), 2, cv2.LINE_AA)
+    for t in texts:
+        c = px(np.array([[t.cx, t.cy]]))[0]
+        if 0 <= c[0] < W and 0 <= c[1] < H and len(t.text) < 40:
+            cv2.putText(img, t.text, (int(c[0]), int(c[1])), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (60, 60, 60), 1, cv2.LINE_AA)
+    ir.preview, ir.A_prev2w = img, A
+
+
+def read_any(path, page_no=0):
+    ext = path.lower().rsplit(".", 1)[-1]
+    if ext == "pdf":
+        return read_pdf(path, page_no=page_no)
+    if ext in ("jpg", "jpeg", "png", "tif", "tiff", "bmp"):
+        return read_raster(path)
+    if ext == "dxf":
+        return read_dxf(path)
+    raise ValueError(f"unsupported file type: {ext}")

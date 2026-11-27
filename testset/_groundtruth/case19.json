@@ -1,0 +1,214 @@
+{
+ "id": 19,
+ "kind": "schematic",
+ "render": "pdf",
+ "style": "fibrewave",
+ "town": "SOUTHAM",
+ "town_display": "Southam",
+ "town_on_sheet": true,
+ "scale": 1250,
+ "scale_on_sheet": true,
+ "rotation_deg": 0,
+ "project": "FTTP build phase 2",
+ "area_code": "B1-89",
+ "drawing_no": "SCH-2532-19",
+ "date": "23/09/2026",
+ "rev": "A",
+ "title": "Spine schematic",
+ "width_scale": 1.0292721511832084,
+ "type_label": "Schematic",
+ "dxf_rot": 0.0,
+ "file": "case19.pdf",
+ "dcs": null,
+ "H_dcs_to_world": null,
+ "frame_world": [
+  [
+   441990.15998924524,
+   261591.68486083898
+  ],
+  [
+   442362.65998924524,
+   261591.68486083898
+  ],
+  [
+   442362.65998924524,
+   261937.93486083898
+  ],
+  [
+   441990.15998924524,
+   261937.93486083898
+  ]
+ ],
+ "elements": [
+  {
+   "id": "PCP26",
+   "type": "CAB",
+   "x": 442153.42271535733,
+   "y": 261856.07769632185,
+   "loc_text": "o/s 34 Daventry Road"
+  },
+  {
+   "id": "UC1024",
+   "type": "CH",
+   "x": 442127.31114936166,
+   "y": 261851.41147617722,
+   "loc_text": "Jct Daventry Road / Pendicke Street"
+  },
+  {
+   "id": "UC1025",
+   "type": "CH",
+   "x": 442201.221858144,
+   "y": 261873.38875951382,
+   "loc_text": "o/s 41 Daventry Road"
+  },
+  {
+   "id": "UC1026",
+   "type": "CH",
+   "x": 442173.9373889679,
+   "y": 261902.857659122,
+   "loc_text": "o/s 10 St Wulstan Way"
+  },
+  {
+   "id": "WP160",
+   "type": "POLE",
+   "x": 442100.4078319542,
+   "y": 261836.10891142534,
+   "loc_text": "o/s 63 Pendicke Street"
+  },
+  {
+   "id": "WP161",
+   "type": "POLE",
+   "x": 442077.58584352734,
+   "y": 261809.0582864715,
+   "loc_text": "o/s 57 Pendicke Street"
+  },
+  {
+   "id": "DPT156",
+   "type": "DP",
+   "x": 442055.7996716011,
+   "y": 261777.94922836559,
+   "loc_text": "Jct Pendicke Street / School Street"
+  },
+  {
+   "id": "UC1027",
+   "type": "CH",
+   "x": 442073.9834644202,
+   "y": 261840.827525854,
+   "loc_text": "o/s 18 Daventry Road"
+  },
+  {
+   "id": "SJ13",
+   "type": "SC",
+   "x": 442020.2033952421,
+   "y": 261831.57805337745,
+   "loc_text": "Jct Daventry Road / School Street"
+  },
+  {
+   "id": "UC1028",
+   "type": "CH",
+   "x": 442221.4324453838,
+   "y": 261859.04914540114,
+   "loc_text": "o/s 10 Daventry Road"
+  },
+  {
+   "id": "UC1029",
+   "type": "CH",
+   "x": 442215.77569606336,
+   "y": 261892.44918270438,
+   "loc_text": "o/s 5 Daventry Road"
+  },
+  {
+   "id": "DPT157",
+   "type": "DP",
+   "x": 442047.8422902604,
+   "y": 261766.39871839504,
+   "loc_text": "Jct Pendicke Street / Pound Way"
+  },
+  {
+   "id": "UC1030",
+   "type": "CH",
+   "x": 442215.0555992803,
+   "y": 261807.50473174494,
+   "loc_text": "Unadopted road"
+  },
+  {
+   "id": "UC1031",
+   "type": "CH",
+   "x": 442187.2039773626,
+   "y": 261747.66194134703,
+   "loc_text": "Unadopted road"
+  },
+  {
+   "id": "UC1032",
+   "type": "CH",
+   "x": 442158.8939200998,
+   "y": 261686.83414367208,
+   "loc_text": "Unadopted road"
+  },
+  {
+   "id": "UC1033",
+   "type": "CH",
+   "x": 442125.4156937021,
+   "y": 261614.89359581113,
+   "loc_text": "Unadopted road"
+  },
+  {
+   "id": "UC1034",
+   "type": "CH",
+   "x": 442247.5998654932,
+   "y": 261882.99348614496,
+   "loc_text": "o/s 11 Daventry Road"
+  },
+  {
+   "id": "DPT158",
+   "type": "DP",
+   "x": 442022.3231220063,
+   "y": 261743.60520040707,
+   "loc_text": "Jct Pendicke Street / The Bull Yard"
+  },
+  {
+   "id": "WP162",
+   "type": "POLE",
+   "x": 442062.05688807706,
+   "y": 261751.9753185544,
+   "loc_text": "o/s 3 Pound Way"
+  },
+  {
+   "id": "WP163",
+   "type": "POLE",
+   "x": 442087.25609909924,
+   "y": 261727.68195960426,
+   "loc_text": "o/s 11 Pound Way"
+  },
+  {
+   "id": "DPT159",
+   "type": "DP",
+   "x": 442112.4572371089,
+   "y": 261703.38975983733,
+   "loc_text": "o/s 17 Pound Way"
+  },
+  {
+   "id": "WP164",
+   "type": "POLE",
+   "x": 442124.08719952824,
+   "y": 261692.1798683,
+   "loc_text": "o/s 19 Pound Way"
+  },
+  {
+   "id": "UC1035",
+   "type": "CH",
+   "x": 442289.0448411725,
+   "y": 261881.97241648156,
+   "loc_text": "o/s 9 Daventry Road"
+  },
+  {
+   "id": "WP165",
+   "type": "POLE",
+   "x": 442122.76296600455,
+   "y": 261661.5965656049,
+   "loc_text": "o/s 5 Pound Way"
+  }
+ ],
+ "routes": [],
+ "frame_dcs": null
+}

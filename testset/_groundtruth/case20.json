@@ -1,0 +1,144 @@
+{
+ "id": 20,
+ "kind": "schematic",
+ "render": "pdf",
+ "style": "northfield",
+ "town": "NEWPORT PAGNELL",
+ "town_display": "Newport Pagnell",
+ "town_on_sheet": false,
+ "scale": 1250,
+ "scale_on_sheet": true,
+ "rotation_deg": 0,
+ "project": "FTTP build phase 1",
+ "area_code": "D5-18",
+ "drawing_no": "SCH-8258-20",
+ "date": "16/04/2026",
+ "rev": "C",
+ "title": "Spine schematic",
+ "width_scale": 1.180026830930229,
+ "type_label": "Schematic",
+ "dxf_rot": 0.0,
+ "file": "case20.pdf",
+ "dcs": null,
+ "H_dcs_to_world": null,
+ "frame_world": [
+  [
+   488626.9984206214,
+   243026.26031888137
+  ],
+  [
+   488999.4984206214,
+   243026.26031888137
+  ],
+  [
+   488999.4984206214,
+   243372.51031888137
+  ],
+  [
+   488626.9984206214,
+   243372.51031888137
+  ]
+ ],
+ "elements": [
+  {
+   "id": "CAB11",
+   "type": "CAB",
+   "x": 488913.95991712983,
+   "y": 243315.61111760337,
+   "loc_text": "o/s 49 Howard Way"
+  },
+  {
+   "id": "DP108",
+   "type": "DP",
+   "x": 488937.8256983474,
+   "y": 243295.72963954342,
+   "loc_text": "o/s 46 Howard Way"
+  },
+  {
+   "id": "P272",
+   "type": "POLE",
+   "x": 488968.8225600209,
+   "y": 243269.97953242456,
+   "loc_text": "o/s 38 Howard Way"
+  },
+  {
+   "id": "JB1146",
+   "type": "CH",
+   "x": 488870.9850762112,
+   "y": 243350.29374030503,
+   "loc_text": "o/s 39 North Crawley Road"
+  },
+  {
+   "id": "JB1147",
+   "type": "CH",
+   "x": 488804.2349678278,
+   "y": 243336.19736334207,
+   "loc_text": "o/s 51 North Crawley Road"
+  },
+  {
+   "id": "JB1148",
+   "type": "CH",
+   "x": 488746.3432527787,
+   "y": 243324.20438063724,
+   "loc_text": "o/s 61 North Crawley Road"
+  },
+  {
+   "id": "JB1149",
+   "type": "CH",
+   "x": 488672.16375856305,
+   "y": 243302.42159969918,
+   "loc_text": "Jct North Crawley Road / Morello Way"
+  },
+  {
+   "id": "P273",
+   "type": "POLE",
+   "x": 488653.27563636017,
+   "y": 243327.9688917241,
+   "loc_text": "o/s 5 Morello Way"
+  },
+  {
+   "id": "DP109",
+   "type": "DP",
+   "x": 488667.72739428765,
+   "y": 243275.54726703907,
+   "loc_text": "o/s 8 Renny Park Road"
+  },
+  {
+   "id": "P274",
+   "type": "POLE",
+   "x": 488678.39659408585,
+   "y": 243233.358110771,
+   "loc_text": "o/s 16 Renny Park Road"
+  },
+  {
+   "id": "P275",
+   "type": "POLE",
+   "x": 488689.0174734835,
+   "y": 243191.03677938427,
+   "loc_text": "o/s 24 Renny Park Road"
+  },
+  {
+   "id": "DP110",
+   "type": "DP",
+   "x": 488699.64330752427,
+   "y": 243148.71612041985,
+   "loc_text": "o/s 30 Renny Park Road"
+  },
+  {
+   "id": "DP111",
+   "type": "DP",
+   "x": 488715.07375108264,
+   "y": 243107.38599513425,
+   "loc_text": "o/s 38 Renny Park Road"
+  },
+  {
+   "id": "P276",
+   "type": "POLE",
+   "x": 488733.8002843256,
+   "y": 243067.73012728154,
+   "loc_text": "o/s 46 Renny Park Road"
+  }
+ ],
+ "routes": [],
+ "frame_dcs": null
+}

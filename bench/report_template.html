@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FibreLocate proof of concept</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600;700&family=Barlow:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: an engineering test report a strategist can forward to a telco
+   IDEA a drawing register: each sheet goes in, its located footprint comes out on the Ordnance Survey map
+   PICTURE case viewer, the received drawing beside its result on the OS base map (true rings vs located dots)
+   COLOUR map white ground, ink #14161a, OS-map beige #e7e5df fields, duct orange #e4572e accent, overhead blue #2563eb
+   TYPE Barlow Semi Condensed 600/700 for titles and figures, Barlow for text
+   LAYOUT finding and four figures across the top, viewer full width below (drawing | map); phones stack title, viewer, stats */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#111416);--ink:light-dark(#14161a,#e9ebed);--muted:light-dark(#5a6067,#a3aab1);--rule:light-dark(#d9d8d2,#2c3236);--field:light-dark(#efede7,#1b1f22);--map:light-dark(#f7f6f2,#f7f6f2);--duct:light-dark(#d9481f,#ff7a4f);--oh:light-dark(#2563eb,#7aa2ff);--bad:light-dark(#b42318,#ff8a80)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Barlow,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,.fig-n{font-family:"Barlow Semi Condensed",Barlow,sans-serif}
+h1{font-size:clamp(32px,4.6vw,50px);line-height:1.05;letter-spacing:-.02em;margin:6px 0 12px;text-wrap:balance;font-weight:700;max-width:22ch}
+h2{font-size:clamp(24px,2.8vw,32px);line-height:1.1;letter-spacing:-.01em;margin:0 0 10px;font-weight:600;text-wrap:balance}
+h3{font-size:19px;margin:0 0 6px;font-weight:600}
+p{margin:0 0 12px;max-width:70ch}
+.band{padding-block:clamp(26px,3.6vw,52px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.top{background:var(--field);border-bottom:1px solid var(--rule)}
+.date{color:var(--muted);font-size:15px}
+.lede{font-size:18px;color:var(--ink);max-width:62ch}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(13.5em,1fr));gap:0;margin-top:22px;border-top:2px solid var(--ink)}
+.fg{padding:14px 18px 6px 0;border-right:1px solid var(--rule);margin-right:18px}
+.fg:last-child{border-right:0}
+.fig-n{font-size:clamp(34px,4vw,46px);font-weight:700;line-height:1;white-space:nowrap}
+.fig-n small{font-size:.5em;font-weight:600;margin-left:3px}
+.fg .lab{font-weight:600;margin-top:6px}
+.fg .sub{color:var(--muted);font-size:15px}
+.acc{color:var(--duct)}
+.chips{display:flex;flex-wrap:wrap;gap:6px 14px;margin:14px 0 16px}
+.grp{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.grp b{font-size:14px;color:var(--muted);font-weight:600;margin-right:2px}
+.chip{font:500 15px Barlow,sans-serif;border:1px solid var(--rule);background:var(--bg);color:var(--ink);border-radius:6px;padding:9px 11px;min-height:44px;cursor:pointer}
+.chip:hover{border-color:var(--ink)}
+.chip[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.chip:focus-visible,.nav button:focus-visible{outline:3px solid var(--duct);outline-offset:2px}
+.viewer{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px}
+figure{margin:0}
+.box{aspect-ratio:4/3;border:1px solid var(--rule);border-radius:4px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.box.d{background:#ffffff}
+.box.m{background:var(--map)}
+.box img{max-width:100%;max-height:100%;object-fit:contain;display:block}
+figcaption{font-size:15px;color:var(--muted);margin-top:8px}
+figcaption strong{color:var(--ink);font-weight:600}
+.key{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:4px}
+.key span{white-space:nowrap}
+.ring{display:inline-block;width:11px;height:11px;border:1.6px solid var(--ink);border-radius:50%;vertical-align:-1px;margin-right:5px}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;vertical-align:0;margin-right:3px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(10.5em,1fr));gap:12px 18px;margin:18px 0 0;padding:14px 0 0;border-top:1px solid var(--rule)}
+.stats div{min-width:0}
+.stats dt{font-size:14px;color:var(--muted)}
+.stats dd{margin:0;font:600 21px "Barlow Semi Condensed",sans-serif;white-space:nowrap}
+.stats dd.bad{color:var(--bad)}
+.note{font-size:15px;color:var(--muted);margin-top:10px}
+.nav{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap}
+.nav button{font:600 15px Barlow,sans-serif;min-height:44px;padding:0 16px;border-radius:6px;border:1px solid var(--ink);background:var(--bg);color:var(--ink);cursor:pointer}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th{font-weight:600;text-align:right;color:var(--muted);border-bottom:2px solid var(--ink);padding:8px 8px;vertical-align:bottom}
+th:first-child,td:first-child{text-align:left}
+td{padding:9px 8px;border-bottom:1px solid var(--rule);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td:first-child{font-weight:600}
+.tfoot{font-size:14px;color:var(--muted);margin-top:10px}
+.cols{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:26px;margin-top:14px}
+.step{border-top:3px solid var(--duct);padding-top:12px}
+.step p{font-size:16px}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:26px}
+.trap{border:1px solid var(--rule);border-radius:6px;padding:16px;background:var(--bg)}
+.trap .out{font:600 20px "Barlow Semi Condensed",sans-serif;margin:4px 0}
+ul{margin:0;padding-left:20px;max-width:75ch}
+li{margin-bottom:8px}
+.band.alt{background:var(--field);border-block:1px solid var(--rule)}
+footer{font-size:14px;color:var(--muted)}
+@media(max-width:760px){.viewer,.cols,.two{grid-template-columns:minmax(0,1fr)}.fg{border-right:0;margin-right:0;border-bottom:1px solid var(--rule)}}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flex;justify-content:space-between;gap:12px;border:0;padding:3px 0}.stack td::before{content:attr(data-l);color:var(--muted);font-weight:400}}
+</style>
+</head>
+<body>
+<header class="band top">
+<div class="wrap">
+<div class="date">FibreLocate proof of concept, 27 November 2026</div>
+<h1>Fibre designs placed on the map with no GIS input</h1>
+<p class="lede">The pipeline was given 20 test drawings in six formats, spread across {{towns}} towns, and located each one against Ordnance Survey open data in under a minute. None of the drawings carried coordinates, and {{notown}} didn't name their town either.</p>
+<div class="figs">
+<div class="fg"><div class="fig-n">{{located}}<small>of {{n}}</small></div><div class="lab">drawings located</div><div class="sub">18 map-based sheets within {{sheet_max}} m; both schematics placed on the right streets</div></div>
+<div class="fg"><div class="fig-n acc">{{med}}<small>m</small></div><div class="lab">median element error</div><div class="sub">{{w3}}% of {{n_el}} network elements within 3 m</div></div>
+<div class="fg"><div class="fig-n">{{tmean}}<small>s</small></div><div class="lab">per drawing, on average</div><div class="sub">slowest {{tmax}} s, against a 5-minute target</div></div>
+<div class="fg"><div class="fig-n">0</div><div class="lab">GIS input</div><div class="sub">no coordinates in the files and no calls to any AI model API</div></div>
+</div>
+</div>
+</header>
+
+<section class="band" id="viewer">
+<div class="wrap">
+<h2>Every drawing, as received and as located</h2>
+<p>Pick a drawing. The left panel shows the file the pipeline received. The right panel shows where the pipeline put it on the OS map, scored against the true positions.</p>
+<div class="chips" id="chips"></div>
+<div class="viewer">
+<figure><div class="box d"><img id="imgD" alt="Input drawing"></div><figcaption id="capD"></figcaption></figure>
+<figure><div class="box m"><img id="imgM" alt="Located result on the Ordnance Survey reference map"></div>
+<figcaption><strong id="capM"></strong><div class="key"><span><i class="ring"></i>true position</span><span><i class="dot" style="background:#d62828"></i><i class="dot" style="background:#1d4ed8"></i><i class="dot" style="background:#15803d"></i>located kit</span><span>black line: error</span><span style="color:#ea580c">orange: duct traced</span><span style="color:#2563eb">blue dashed: overhead</span><span>grey dashed: sheet footprint</span></div></figcaption></figure>
+</div>
+<dl class="stats" id="stats"></dl>
+<div class="note" id="notes"></div>
+<div class="nav"><button id="prev" type="button">Previous drawing</button><button id="next" type="button">Next drawing</button></div>
+</div>
+</section>
+
+<section class="band alt">
+<div class="wrap">
+<h2>Every map-based type lands within about 2 m; schematics are inferred to tens of metres</h2>
+<div class="scroll"><table class="stack" id="tbl"></table></div>
+<p class="tfoot">Whole-sheet error compares the recovered transform with the true one across the map frame. Element error is distance from each detected item to its true position, and includes 1 to 3 m of drafting distortion built into the test drawings on purpose. Schematics carry no geography, so their nodes are placed from labels such as "o/s 23 Daventry Road" and matched within 400 m. Routes traced for scans covers the three colour scans; on the greyscale photocopy, cable routes aren't attempted.</p>
+<p class="tfoot" id="bands"></p>
+</div>
+</section>
+
+<section class="band">
+<div class="wrap">
+<h2>How it finds the location</h2>
+<div class="cols">
+<div class="step"><h3>Read the sheet, including its legend</h3><p>Text comes from the PDF text layer, or from OCR on scans, rotated street labels included. The legend printed on the sheet teaches the pipeline that operator's symbols, colours and dash styles, so it needs no training per operator. Kit is then found by matching those symbols, and cable routes are traced by colour and dash pattern. In CAD files, block and layer names do the same job.</p></div>
+<div class="step"><h3>Work out the place from street names</h3><p>Labels are matched against 59,320 named streets. Common names are ambiguous ("High Street" appears 288 times in this one map square), so the pipeline looks for the spot where all the sheet's streets sit together, and a town in the title block adds weight. Each label then votes on the drawing's scale, rotation and offset, because a label has to lie on its street and run along it.</p></div>
+<div class="step"><h3>Lock the linework to the real roads</h3><p>A robust fit pulls the drawing's kerb lines and buildings onto the Ordnance Survey reference, and scans get a projective correction for skew and paper distortion. A self-check then confirms that the street labels sit on their streets under the final pose. If they don't, the result is flagged as uncertain rather than reported as located.</p></div>
+</div>
+</div>
+</section>
+
+<section class="band alt">
+<div class="wrap">
+<h2>It says when it doesn't know</h2>
+<p>Two extra trap drawings were built to tempt it into a confident wrong answer.</p>
+<div class="two" id="traps"></div>
+</div>
+</section>
+
+<section class="band">
+<div class="wrap two">
+<div>
+<h2>What this proves, and what it doesn't yet</h2>
+<ul>
+<li>The test drawings are synthetic. They are drawn over real OS geography, in the styles of four fictional operators, with true coordinates kept back for scoring. No real operator drawing has been through the pipeline yet.</li>
+<li>Their base mapping comes from the same OS data as the reference, deliberately warped and edited (missing and extra buildings, an extra road). Real designs sit on OS MasterMap or other base maps, so the final fit will be looser. Expect errors nearer 1 to 3 m.</li>
+<li>It relies on readable street names. A sheet with no names would need geometry-only matching (junction fingerprints), which isn't built yet.</li>
+<li>Kit detection needs a legend on the sheet, or block names in CAD. On greyscale scans, kit is found but cable routes can't be separated by colour, so they aren't traced.</li>
+<li>Schematics are placed by interpolating house numbers. An address gazetteer such as AddressBase would put each node on its property.</li>
+<li>Reference data is loaded for one 100 km square. National coverage is the same open data, 55 squares. For scans, the paper size (A3) is assumed to get an initial scale, which the fit then refines.</li>
+</ul>
+</div>
+<div>
+<h2>Next: 20 real drawings</h2>
+<p>The strongest next step is a real-world run. That needs 20 real drawings across the types you care about, with known coordinates for 3 to 5 of them. They would go through this same harness and come back with the same scorecard.</p>
+<p>After that, in order of value:</p>
+<ul>
+<li>national OS coverage</li>
+<li>AddressBase for schematics</li>
+<li>geometry-only matching for unlabelled sheets</li>
+<li>a vision model for messy legends, on an agreed API budget</li>
+<li>export straight into the client's GIS (GeoJSON is produced today)</li>
+</ul>
+</div>
+</div>
+</section>
+
+<footer class="band alt"><div class="wrap">Reference mapping: contains OS data © Crown copyright and database right 2026, used under the Open Government Licence. Test drawings, operators and network IDs are fictional. Reference map load: {{ref_load}} s, once per session.</div></footer>
+
+<script>
+{
+const D=/*__DATA__*/{};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pct=v=>v==null?'–':Math.round(v*100)+'%';
+const m=(v,d=1)=>v==null?'–':Number(v).toFixed(d)+' m';
+const C=D.cases;
+const order=['Vector PDF design','Scanned as-built','Rotated sheet (vector PDF)','High-level design','CAD file (local grid)','Schematic'];
+const short={'Vector PDF design':'Vector PDF','Scanned as-built':'Scanned','Rotated sheet (vector PDF)':'Rotated','High-level design':'High-level','CAD file (local grid)':'CAD','Schematic':'Schematic'};
+const chips=document.getElementById('chips');
+chips.innerHTML=order.map(t=>'<div class="grp"><b>'+esc(short[t])+'</b>'+C.filter(c=>c.type===t).map(c=>'<button class="chip" type="button" data-id="'+c.id+'" aria-pressed="false">'+esc(c.town)+'</button>').join('')+'</div>').join('');
+const seq=order.flatMap(t=>C.filter(c=>c.type===t).map(c=>c.id));
+let cur=seq[0];
+function show(id,push){
+ const c=C.find(x=>x.id===id);if(!c)return;cur=id;
+ const n=String(id).padStart(2,'0');
+ document.getElementById('imgD').src='img/case'+n+'_drawing.jpg';
+ document.getElementById('imgM').src='img/case'+n+'_map.png';
+ document.getElementById('capD').innerHTML='<strong>'+esc(c.type)+'</strong>, '+esc(c.town)+'. File: '+esc(c.file)+(c.town_on?'':'. Town not named on the sheet');
+ document.getElementById('capM').textContent=(c.status==='located'?'Located':'Status: '+c.status)+' on the OS reference map';
+ const schem=c.type==='Schematic';
+ const st=[
+  ['Status',c.located?'Located':esc(c.status),!c.located],
+  [schem?'Placement':'Whole-sheet error',schem?'inferred':m(c.sheet)],
+  ['Element error, median',schem?Math.round(c.med)+' m':m(c.med)],
+  ['Element error, 90th %',schem?Math.round(c.p90)+' m':m(c.p90)],
+  ['Kit found',c.nm+' of '+c.ngt],
+  ['False detections',String(c.npred-c.nm)],
+  ['Cable routes traced',c.routes==null?(schem?'n/a':'not traced'):pct(c.routes)],
+  ['Street labels agreeing',c.la==null?'–':c.la+' of '+c.lm],
+  ['Scale read',c.scale?(c.scale===1?'1:1 CAD units':'1:'+c.scale):'–'],
+  ['Time',c.time+' s']];
+ document.getElementById('stats').innerHTML=st.map(s=>'<div><dt>'+s[0]+'</dt><dd'+(s[2]?' class="bad"':'')+'>'+s[1]+'</dd></div>').join('');
+ const legend=c.legend.length?'Legend learned from the sheet: '+c.legend.map(esc).join('; ')+'. ':'';
+ document.getElementById('notes').innerHTML=legend+c.notes.map(esc).join(' ');
+ for(const b of chips.querySelectorAll('.chip'))b.setAttribute('aria-pressed',String(+b.dataset.id===id));
+ if(push){try{history.replaceState(null,'','#case-'+n)}catch(e){}}
+}
+chips.addEventListener('click',e=>{const b=e.target.closest('.chip');if(b)show(+b.dataset.id,true)});
+const step=d=>{const i=seq.indexOf(cur);show(seq[(i+d+seq.length)%seq.length],true)};
+document.getElementById('prev').addEventListener('click',()=>step(-1));
+document.getElementById('next').addEventListener('click',()=>step(1));
+document.addEventListener('keydown',e=>{if(e.target.closest('input,textarea'))return;if(e.key==='ArrowRight')step(1);if(e.key==='ArrowLeft')step(-1)});
+const fromHash=()=>{const h=/^#case-(\d+)$/.exec(location.hash);return h?+h[1]:null};
+show(fromHash()||seq[0],false);
+window.addEventListener('hashchange',()=>{const h=fromHash();if(h)show(h,false)});
+const G=D.groups;
+document.getElementById('tbl').innerHTML='<thead><tr><th>Design type</th><th>Drawings</th><th>Located</th><th>Whole-sheet error</th><th>Element error</th><th>Within 3 m</th><th>Kit found</th><th>Correct</th><th>Routes traced</th><th>Time</th></tr></thead><tbody>'+
+ G.map(g=>{const sc=g.type==='Schematic';return '<tr><td>'+esc(g.type)+'</td><td>'+g.n+'</td><td>'+g.located+' of '+g.n+'</td><td>'+(sc?'inferred':m(g.sheet))+'</td><td>'+(sc?Math.round(g.med)+' m':m(g.med))+'</td><td>'+pct(g.w3)+'</td><td>'+pct(g.recall)+'</td><td>'+pct(g.prec)+'</td><td>'+(g.routes==null?'n/a':pct(g.routes))+'</td><td>'+g.time+' s</td></tr>'}).join('')+'</tbody>';
+const B=D.summary.bands;
+document.getElementById('bands').textContent='Confidence bands track real error. '+Object.entries(B).map(([k,v])=>k+': '+v.n+' elements, median '+v.med+' m, 90th percentile '+v.p90+' m, worst '+v.max+' m').join('. ')+'. Overall, '+D.summary.recall+'% of kit on map-based sheets was found and '+D.summary.prec+'% of detections were correct.';
+document.getElementById('traps').innerHTML=D.traps.map(t=>'<div class="trap"><h3>'+esc(t.label)+'</h3><div class="out">'+(t.status==='failed'?'Refused to locate it':'Flagged as uncertain')+'</div><p>'+(t.status==='failed'?'No consistent position was found ('+esc(t.reason)+'), so nothing was reported as located.':esc((t.selfcheck||'').replace('self-check: ',''))+'. All '+t.n_el+' detected items were marked '+esc(t.bands.join(', ').toLowerCase())+' for human review.')+'</p></div>').join('');
+}
+</script>
+</body>
+</html>

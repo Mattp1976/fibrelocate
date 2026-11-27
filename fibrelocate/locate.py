@@ -1,0 +1,412 @@
+"""Locating a drawing on the map, in three steps.
+
+1. Coarse  - which town/street cluster? Street labels are matched against the
+             gazetteer; ambiguous names ("High Street": 288 in this square) are resolved
+             by co-occurrence (the streets on one sheet must be near each other), with a
+             bonus near any place name in the title block.
+2. Anchor  - a generalised Hough transform: every street label must lie on its street
+             and run along it. Each label votes for rotations and translations; the
+             pose where most labels agree wins.
+3. Refine  - robust ICP between the drawing's base-map linework and the reference
+             (kerb-line model + buildings, or centrelines), similarity transform, then a
+             projective fit for scans.
+"""
+from __future__ import annotations
+
+import math
+import re
+
+import numpy as np
+from scipy.spatial import cKDTree
+from scipy.ndimage import uniform_filter, gaussian_filter1d
+import shapely
+from shapely.geometry import box, Point
+
+from .geom import apply, similarity, fit_similarity, fit_homography, angdiff_pi, decompose_similarity
+from .refmap import sample_lines, norm_name
+
+NON_STREET = re.compile(r"^(LEGEND|KEY|SCALE|NORTH|N|DATE|REV|CLIENT|PROJECT|TITLE|DRAWING|AREA|LOCATION|SITE)\b", re.I)
+# drawing vocabulary that must never be read as a place (CLIENT ~ Clent, SCALE ~ Scales, TITLE ~ Titley, Chamber ~ Camber)
+SHEET_WORDS = {"CLIENT", "PROJECT", "TITLE", "SCALE", "DATE", "REV", "REVISION", "DRAWING", "DRAWING NO", "DRAWN", "CHECKED",
+               "APPROVED", "AREA", "LOCATION", "SITE", "LEGEND", "KEY", "NORTH", "SHEET", "STATUS", "NOTES", "PHASE",
+               "DESIGN", "LOW LEVEL DESIGN", "HIGH LEVEL DESIGN", "AS BUILT", "AS BUILT RECORD", "SCHEMATIC", "CABINET",
+               "CHAMBER", "POLE", "JOINT", "CLOSURE", "DUCT", "CABLE", "ROUTE", "OVERHEAD", "UNDERGROUND", "SPLICE",
+               "DISTRIBUTION", "BASE MAPPING", "COPYRIGHT", "CROWN", "CONTAINS", "UNITS", "METRES", "MILES"}
+
+
+def _is_sheet_word(text):
+    from .vision import classify_label
+    n = norm_name(text) or ""
+    if n in SHEET_WORDS or any(w in n.split() for w in ("COPYRIGHT", "OPENDATA", "CROWN")):
+        return True
+    return classify_label(text, "point") is not None or classify_label(text, "line") is not None
+ID_LIKE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$", re.I)
+
+
+def street_observations(R, texts):
+    obs, seen = [], {}
+    for t in texts:
+        s = t.text.strip()
+        letters = sum(c.isalpha() for c in s)
+        if letters < 4 or ID_LIKE.match(s) or NON_STREET.match(s) or (norm_name(s) or "") in SHEET_WORDS:
+            continue
+        m = R.match_street(s, limit=3, cutoff=84)
+        if not m:
+            continue
+        # an exact name match makes the near-miss alternatives noise; otherwise keep close runners-up
+        m = [x for x in m if x[1] >= (100 if m[0][1] >= 99.5 else m[0][1] - 4)]
+        top = m[0][0]
+        if top in seen:                        # same street labelled twice: keep both positions but one vote
+            seen[top].append(t)
+            obs.append(dict(text=t, matches=m, dup=True))
+            continue
+        seen[top] = [t]
+        obs.append(dict(text=t, matches=m, dup=False))
+    return obs
+
+
+def place_observations(R, lines, hints=None):
+    """Town / village names and postcodes from the title block (and any user hint)."""
+    out = []
+    for h in (hints or []):
+        for p in R.match_postcodes(h):
+            out.append(dict(name=p["pc"], score=100.0, x=p["x"], y=p["y"], kind="postcode", weight=3.0))
+        for name, sc in R.match_place(h, limit=2, cutoff=88):
+            for _, p in R.place_points(name).head(6).iterrows():
+                out.append(dict(name=name, score=sc, x=p["x"], y=p["y"], kind="hint", weight=2.0))
+    for line in lines:
+        for p in R.match_postcodes(line):
+            out.append(dict(name=p["pc"], score=100.0, x=p["x"], y=p["y"], kind="postcode", weight=2.0))
+        if _is_sheet_word(line):
+            continue
+        s = re.sub(r"^[A-Z ]{3,12}:\s*", "", line.strip(), flags=re.I)
+        frags = [s] + re.split(r"[-,/|()]+", s)
+        for f in frags:
+            f = f.strip()
+            if len(f) < 4 or _is_sheet_word(f):
+                continue
+            for name, sc in R.match_place(f, limit=2, cutoff=95 if len(f) < 9 else 90):
+                for _, p in R.place_points(name).head(12).iterrows():
+                    out.append(dict(name=name, score=sc, x=p["x"], y=p["y"], kind="place", weight=1.2))
+    return out
+
+
+def coarse_candidates(R, obs, places, max_cands=4):
+    """Return candidate areas [(x, y, support, n_labels)] ranked by support."""
+    lab_inst = []
+    for o in obs:
+        if o["dup"]:
+            continue
+        iids, scs = [], []
+        for name, sc in o["matches"]:
+            for iid in R.name_to_iids.get(name, []):
+                iids.append(iid)
+                scs.append(sc / 100.0)
+        if iids:
+            b = R.S_b[iids]
+            w = 1.0 / (1.0 + math.log(1 + len(set(iids))))
+            lab_inst.append(dict(b=b, sc=np.array(scs), w=w, iids=iids))
+    centres = []
+    for li in lab_inst:
+        centres.append(np.c_[(li["b"][:, 0] + li["b"][:, 2]) / 2, (li["b"][:, 1] + li["b"][:, 3]) / 2])
+    for p in places:
+        centres.append(np.array([[p["x"], p["y"]]]))
+    if not centres:
+        return []
+    C = np.unique(np.round(np.vstack(centres), 0), axis=0)
+    support = np.zeros(len(C))
+    nlab = np.zeros(len(C))
+    for li in lab_inst:
+        b = li["b"]
+        dx = np.maximum(0, np.maximum(b[None, :, 0] - C[:, None, 0], C[:, None, 0] - b[None, :, 2]))
+        dy = np.maximum(0, np.maximum(b[None, :, 1] - C[:, None, 1], C[:, None, 1] - b[None, :, 3]))
+        d = np.hypot(dx, dy)
+        near = (d < 650) * li["sc"][None, :]
+        best = near.max(1)
+        support += li["w"] * best
+        nlab += best > 0
+    # places / postcodes boost areas the sheet's own streets agree with; they only stand alone if no street matched
+    gate = np.minimum(1.0, nlab / 2.0) if lab_inst else np.ones(len(C))
+    for p in places:
+        d = np.hypot(C[:, 0] - p["x"], C[:, 1] - p["y"])
+        rad = 1500.0 if p.get("kind") == "postcode" else 2500.0
+        g = np.ones(len(C)) if p.get("kind") == "hint" else gate
+        support += g * p.get("weight", 1.2) * np.exp(-(d / rad) ** 2) * (p["score"] / 100)
+    order = np.argsort(-support)
+    out = []
+    for i in order:
+        if support[i] <= 0:
+            break
+        if all(np.hypot(*(C[i] - np.array(o[:2]))) > 1200 for o in out):
+            out.append((float(C[i, 0]), float(C[i, 1]), float(support[i]), int(nlab[i])))
+        if len(out) >= max_cands:
+            break
+    return out
+
+
+def _label_samples(roads, o):
+    names = [n for n, _ in o["matches"]]
+    sel = roads[roads["name"].isin(names)]
+    if len(sel) == 0:
+        return None
+    pts, dirs = sample_lines(sel.geometry.values, step=2.5)
+    if len(pts) == 0:
+        return None
+    return pts, np.mod(np.arctan2(dirs[:, 1], dirs[:, 0]), math.pi)
+
+
+def hough_anchor(R, obs, centre, scales, radius=1100.0, cell=6.0, ang_tol_deg=12.0):
+    """Vote for (scale, rotation, translation) mapping W -> world. Returns ranked hypotheses."""
+    L = []
+    area_roads = R.roads_in((centre[0] - radius, centre[1] - radius, centre[0] + radius, centre[1] + radius), margin=300)
+    for o in obs:
+        smp = _label_samples(area_roads, o)
+        if smp is None:
+            continue
+        nm = o["matches"][0][0]
+        n_inst = len(R.name_to_iids.get(nm, []))
+        w = 1.0 / (1.0 + 0.5 * math.log(1 + n_inst))
+        L.append(dict(p=np.array([o["text"].cx, o["text"].cy]), th=o["text"].angle % math.pi, pts=smp[0], ang=smp[1],
+                      w=w * (0.5 if o["dup"] else 1.0), name=nm))
+    if len(L) < 2:
+        return []
+    # rotation histogram (1-degree bins over [0, pi))
+    hist = np.zeros(180)
+    for l in L:
+        a = np.mod(l["ang"] - l["th"], math.pi)
+        h, _ = np.histogram(a, bins=180, range=(0, math.pi))
+        if h.sum():
+            hist += l["w"] * np.minimum(h / h.sum() * 12, 1.0)
+    hs = gaussian_filter1d(hist, 2.0, mode="wrap")
+    peaks = []
+    for _ in range(4):
+        k = int(np.argmax(hs))
+        if hs[k] <= 0:
+            break
+        peaks.append(math.radians(k + 0.5))
+        for d in range(-8, 9):
+            hs[(k + d) % 180] = 0
+    hyps = []
+    tol = math.radians(ang_tol_deg)
+    for s in scales:
+        for pk in peaks:
+            for psi in (pk, pk + math.pi):
+                c, n = math.cos(psi), math.sin(psi)
+                Rm = np.array([[c, -n], [n, c]])
+                ext = radius + 1500
+                nb = int(2 * ext / cell)
+                grid = np.zeros((nb, nb), np.float32)
+                cand_lists = []
+                for li, l in enumerate(L):
+                    ok = angdiff_pi(l["ang"], l["th"] + psi) < tol
+                    if not ok.any():
+                        cand_lists.append(None)
+                        continue
+                    t = l["pts"][ok] - s * (Rm @ l["p"])
+                    ij = np.floor((t - (np.array(centre) - ext)) / cell).astype(int)
+                    good = (ij >= 0).all(1) & (ij < nb).all(1)
+                    ij = np.unique(ij[good], axis=0)
+                    if len(ij):
+                        np.add.at(grid, (ij[:, 1], ij[:, 0]), l["w"])
+                    cand_lists.append(t[good])
+                g2 = uniform_filter(grid, size=3, mode="constant") * 9
+                k = int(np.argmax(g2))
+                iy, ix = divmod(k, nb)
+                peak = np.array(centre) - ext + (np.array([ix, iy]) + 0.5) * cell
+                # refine translation with supporting candidates; count supporting labels
+                sup_pts, nsup, wsum = [], 0, 0.0
+                for l, tl in zip(L, cand_lists):
+                    if tl is None or len(tl) == 0:
+                        continue
+                    d = np.hypot(*(tl - peak).T)
+                    j = np.argmin(d)
+                    if d[j] < 2 * cell:
+                        sup_pts.append(tl[j])
+                        nsup += 1
+                        wsum += l["w"]
+                if nsup == 0:
+                    continue
+                tt = np.mean(sup_pts, 0)
+                hyps.append(dict(s=s, psi=psi % (2 * math.pi), t=tt, support=wsum, nlab=nsup, H=similarity(s, psi, tt)))
+    hyps.sort(key=lambda h: (-h["support"], -h["nlab"]))
+    # dedupe near-identical hypotheses
+    out = []
+    for h in hyps:
+        if all(not (abs(h["s"] / o["s"] - 1) < 0.03 and abs(math.remainder(h["psi"] - o["psi"], 2 * math.pi)) < 0.05
+                    and np.hypot(*(h["t"] - o["t"])) < 25) for o in out):
+            out.append(h)
+        if len(out) >= 6:
+            break
+    return out
+
+
+# ---------------------------------------------------------------------------
+def reference_points(R, bounds, mode, step=1.0):
+    if mode == "casing":
+        lines = R.casing_lines(bounds) + R.building_lines(bounds)
+    else:
+        r = R.roads_in(bounds)
+        lines = list(r.geometry.values)
+    pts, _ = sample_lines(lines, step=step)
+    return pts
+
+
+def icp(P, H0, Q, tree, model="similarity", iters=45, schedule=(16, 12, 9, 7, 5, 4, 3.5, 3, 2.5)):
+    H = H0.copy()
+    probe = P[np.linspace(0, len(P) - 1, min(len(P), 50)).astype(int)]
+    for k in range(iters):
+        dmax = schedule[min(k // 4, len(schedule) - 1)]
+        X = apply(H, P)
+        d, j = tree.query(X, distance_upper_bound=dmax)
+        ok = np.isfinite(d)
+        if ok.sum() < 25:
+            break
+        r = d[ok] / dmax
+        w = (1 - r ** 2) ** 2
+        if model == "similarity":
+            Hn = fit_similarity(P[ok], Q[j[ok]], w)
+        else:
+            Hn = fit_homography(P[ok], Q[j[ok]], w)
+        move = np.hypot(*(apply(Hn, probe) - apply(H, probe)).T).max()
+        H = Hn
+        if k > 12 and move < 0.02:
+            break
+    X = apply(H, P)
+    d, _ = tree.query(X, distance_upper_bound=6.0)
+    fin = np.isfinite(d)
+    inl3 = float((d < 3.0).mean()) if len(d) else 0.0
+    med = float(np.median(d[fin])) if fin.any() else 99.0
+    return H, inl3, med, d
+
+
+def frame_bounds(H, frame_w, base_pts, margin=90.0):
+    if frame_w is not None:
+        X = apply(H, frame_w)
+    else:
+        X = apply(H, base_pts[:: max(1, len(base_pts) // 500)])
+    x0, y0 = X.min(0) - margin
+    x1, y1 = X.max(0) + margin
+    return (x0, y0, x1, y1)
+
+
+def scale_candidates(ir):
+    """Metres per W unit."""
+    if ir.kind == "dxf":
+        if ir.unit_m:
+            return [ir.unit_m]
+        return [1.0, 0.001, 0.01, 0.0254]
+    base = ir.unit_m                                   # paper metres per W unit
+    std = (1250, 1000, 500, 2500, 2000, 5000)
+    if ir.scale_hint:
+        c = [base * ir.scale_hint]
+        if ir.kind == "raster":                      # paper size assumed: allow other A-sizes
+            c += [base * ir.scale_hint * f for f in (0.707, 1.414, 0.5, 2.0)]
+        if ir.scale_hint not in std:                 # unusual value: keep the standard set as fallback
+            c += [base * N for N in std]
+        return c
+    return [base * N for N in std]
+
+
+def label_consistency(R, obs, H, tol=14.0):
+    """Fraction of matched street labels that land on (a road carrying) their street name."""
+    if not obs:
+        return 0.0
+    P = apply(H, [[o["text"].cx, o["text"].cy] for o in obs])
+    x0, y0 = P.min(0) - 60
+    x1, y1 = P.max(0) + 60
+    roads = R.roads_in((x0, y0, x1, y1), margin=200)
+    ok = 0
+    for o, p in zip(obs, P):
+        names = [n for n, _ in o["matches"][:2]]
+        sel = roads[roads["name"].isin(names)]
+        if len(sel) and float(shapely.distance(sel.geometry.values, Point(*p)).min()) < tol:
+            ok += 1
+    return ok / len(obs)
+
+
+def georeference(R, ir, log=None, hints=None, progress=None):
+    log = log if log is not None else []
+    progress = progress or (lambda *a: None)
+    obs = street_observations(R, ir.map_texts)
+    places = place_observations(R, ir.title_lines, hints)
+    log.append(f"street labels read: {len(ir.map_texts)}; matched to gazetteer: {len(obs)}; place names / postcodes: "
+               f"{sorted(set(p['name'] for p in places))}")
+    progress("Finding the area from street names")
+    cands = coarse_candidates(R, obs, places)
+    if not cands:
+        return dict(status="failed", reason="no street or place names matched", log=log, obs=obs)
+    scales = scale_candidates(ir)
+    best = None
+    tried = 0
+    for (cx, cy, sup, nl) in cands[:3]:
+        progress("Locking the drawing to the roads")
+        hyps = hough_anchor(R, obs, (cx, cy), scales)
+        log.append(f"candidate area ({cx:.0f},{cy:.0f}) support={sup:.2f} labels={nl}: {len(hyps)} pose hypotheses")
+        for h in hyps[:4]:
+            tried += 1
+            bnds = frame_bounds(h["H"], ir.frame_w, ir.base_pts)
+            res_modes = []
+            for mode in ("casing", "centre"):
+                Q = reference_points(R, bnds, mode)
+                if len(Q) < 50 or len(ir.base_pts) < 50:
+                    continue
+                tree = cKDTree(Q)
+                H, inl, med, d = icp(ir.base_pts, h["H"], Q, tree)
+                res_modes.append((inl, med, mode, H, Q, tree, d))
+            if not res_modes:
+                continue
+            inl, med, mode, H, Q, tree, d = max(res_modes, key=lambda r: r[0])
+            # pose sanity: ICP should not wander far from the anchor
+            drift = np.hypot(*(apply(H, ir.base_pts[::97]) - apply(h["H"], ir.base_pts[::97])).T).mean()
+            lc = label_consistency(R, obs, H)
+            score = inl * (1.0 if drift < 60 else 0.5) + 0.6 * lc + 0.01 * h["nlab"]
+            cand = dict(H=H, H_anchor=h["H"], inl=inl, med=med, mode=mode, hyp=h, score=score, Q=Q, tree=tree, d=d,
+                        area=(cx, cy), drift=drift, lc=lc)
+            if best is None or cand["score"] > best["score"]:
+                best = cand
+        if best is not None and best["inl"] > 0.55 and best["lc"] >= 0.7 and best["hyp"]["nlab"] >= 3:
+            break
+    if best is None:
+        return dict(status="failed", reason="no consistent pose found", log=log, obs=obs)
+    # projective refinement for scans (paper distortion, skewed scanning)
+    model = "similarity"
+    H_sim = best["H"].copy()
+    if ir.kind == "raster":
+        Hh, inl_h, med_h, d_h = icp(ir.base_pts, best["H"], best["Q"], best["tree"], model="homography", iters=25,
+                                   schedule=(4, 3.5, 3, 2.5))
+        if inl_h > best["inl"] + 0.01:
+            best.update(H=Hh, inl=inl_h, med=med_h, d=d_h)
+            model = "homography"
+    s, psi, t = decompose_similarity(H_sim)
+    log.append(f"pose: matched {best['hyp']['nlab']} labels; ICP ({best['mode']}) inliers@3m={best['inl']:.2f}, "
+               f"median residual={best['med']:.2f} m; model={model}; tried {tried} hypotheses")
+    log.append(f"self-check: {best['lc']:.0%} of matched street labels sit on their street under the final pose")
+    lc_ok = best["lc"] >= (0.6 if len(obs) >= 4 else 0.5)
+    status = "located" if (best["inl"] >= 0.35 and best["hyp"]["nlab"] >= 2 and lc_ok) else "uncertain"
+    return dict(status=status, H=best["H"], H_sim=H_sim, model=model, inlier_frac=best["inl"], median_resid=best["med"],
+                labels_agreeing=best["hyp"]["nlab"], labels_matched=len(obs), mode=best["mode"], label_consistency=best["lc"],
+                metres_per_unit=s, rotation_deg=math.degrees(psi) % 360, log=log, obs=obs,
+                resid=best["d"], area=best["area"], places=places)
+
+
+def element_confidence(ir, geo, xy_world, radius=45.0):
+    """Per-element confidence from local fit quality of the base map around it."""
+    X = apply(geo["H"], ir.base_pts)
+    d = geo["resid"]
+    tree = cKDTree(X)
+    out = []
+    g_inl = geo["inlier_frac"]
+    glob = min(1.0, max(0.0, (g_inl - 0.2) / 0.45)) * min(1.0, 0.4 + 0.15 * geo["labels_agreeing"])
+    for p in xy_world:
+        idx = tree.query_ball_point(p, radius)
+        if len(idx) < 8:
+            loc_q, med = 0.35, 6.0
+        else:
+            dd = d[idx]
+            fin = np.isfinite(dd)
+            med = float(np.median(np.where(fin, dd, 6.0)))
+            loc_q = float(fin.mean() * math.exp(-med / 2.5))
+        c = glob * (0.35 + 0.65 * loc_q)
+        band = "High" if c >= 0.55 else ("Medium" if c >= 0.3 else "Low")
+        out.append((round(c, 3), band, round(med, 2)))
+    return out

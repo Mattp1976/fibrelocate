@@ -1,0 +1,11 @@
+data
+testset
+testset_traps
+testset_new
+out
+scratch
+bench
+gen
+scripts
+*.zip
+__pycache__

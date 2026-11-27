@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FibreLocate</title>
+<link rel="stylesheet" href="/static/vendor/leaflet.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@500;600;700&family=Barlow:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work tool: a review desk for network records
+   IDEA a light table: the drawing laid over the real map, checked, corrected, signed off
+   PICTURE the map with the drawing overlay and its kit, full height
+   COLOUR white panels, ink #14161a, OS-map beige #efede7 fields, duct orange #d9481f for actions
+   TYPE Barlow Semi Condensed for headings and figures, Barlow for text
+   LAYOUT drawings list | map | details on desktop; stacked on phones */
+:root{color-scheme:light;--bg:#ffffff;--ink:#14161a;--muted:#5a6067;--rule:#dcdad3;--field:#f3f1ec;--acc:#d9481f;--ok:#0f766e;--warn:#b45309;--bad:#b42318;--sel:#fff3ec}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{background:var(--field);color:var(--ink);font:15px/1.45 Barlow,system-ui,sans-serif;display:flex;flex-direction:column}
+h1,h2,h3,.big{font-family:"Barlow Semi Condensed",Barlow,sans-serif}
+button,input,select{font:inherit}
+button{cursor:pointer}
+header{display:flex;align-items:center;gap:14px;padding:10px 16px;background:var(--ink);color:#fff;flex-wrap:wrap}
+header h1{font-size:22px;margin:0;font-weight:700;letter-spacing:-.01em}
+.health{font-size:14px;color:#c9cdd2}
+.health b{color:#fff;font-weight:600}
+.grow{flex:1}
+.upl{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.upl input[type=text]{height:40px;border-radius:6px;border:1px solid #4b5157;background:#22262a;color:#fff;padding:0 10px;width:210px}
+.btn{height:40px;padding:0 14px;border-radius:6px;border:1px solid var(--ink);background:#fff;color:var(--ink);font-weight:600}
+.btn.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.sm{height:34px;padding:0 10px;font-size:14px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn:focus-visible,.chip:focus-visible{outline:3px solid #f59e0b;outline-offset:2px}
+main{flex:1;display:grid;grid-template-columns:270px minmax(0,1fr) 360px;min-height:0}
+aside,section.detail{background:var(--bg);overflow:auto;border-right:1px solid var(--rule)}
+section.detail{border-right:0;border-left:1px solid var(--rule)}
+.pad{padding:14px}
+.list h2,.detail h2{font-size:18px;margin:0 0 8px}
+.job{padding:10px 14px;border-bottom:1px solid var(--rule);cursor:pointer}
+.job:hover{background:#fafaf8}
+.job.on{background:var(--sel);box-shadow:inset 3px 0 0 var(--acc)}
+.job .f{font-weight:600;overflow-wrap:anywhere}
+.job .s{font-size:13px;color:var(--muted)}
+.pill{display:inline-block;font-size:12px;font-weight:600;padding:1px 7px;border-radius:10px;border:1px solid currentColor;white-space:nowrap}
+.pill.located{color:var(--ok)}.pill.uncertain{color:var(--warn)}.pill.failed,.pill.error{color:var(--bad)}.pill.queued,.pill.running{color:var(--muted)}
+.stage{position:relative;display:flex;flex-direction:column;min-height:0}
+.tabs{display:flex;gap:6px;padding:8px 10px;background:var(--bg);border-bottom:1px solid var(--rule);flex-wrap:wrap;align-items:center}
+.chip{height:34px;padding:0 12px;border-radius:6px;border:1px solid var(--rule);background:#fff;font-weight:500}
+.chip[aria-pressed=true]{background:var(--ink);color:#fff;border-color:var(--ink)}
+.op{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--muted);margin-left:auto}
+.op input{width:120px;accent-color:var(--acc)}
+.views{flex:1;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);min-height:0}
+#map,.sheetwrap{height:100%}
+.views.split{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+#map{min-height:360px}
+.sheetwrap{position:relative;overflow:auto;background:#d9d7d0;min-height:360px}
+.sheet{position:relative;display:inline-block;transform-origin:0 0}
+.sheet img{display:block;max-width:none}
+.sheet svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.sheetbar{position:absolute;right:10px;top:10px;display:flex;gap:6px;z-index:5}
+.banner{padding:10px 14px;background:#fff7ed;border-bottom:1px solid #fed7aa;font-size:14px}
+.banner.info{background:#eef6ff;border-color:#c7ddff}
+.empty{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;text-align:center;color:var(--muted);padding:30px}
+.empty .big{font-size:28px;color:var(--ink);font-weight:700}
+.drop{border:2px dashed var(--rule);border-radius:10px;padding:26px;max-width:520px;background:#fff}
+dl.kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:8px 0 12px;font-size:14px}
+dl.kv dt{color:var(--muted)}
+dl.kv dd{margin:0;font-weight:600;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bars{display:flex;height:10px;border-radius:5px;overflow:hidden;background:var(--field);margin:4px 0 4px}
+.bars i{display:block;height:100%}
+.legendrow{display:flex;gap:10px;flex-wrap:wrap;font-size:13px;color:var(--muted)}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px;vertical-align:-1px;border:1.5px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.35)}
+.blk{border-top:1px solid var(--rule);padding:12px 14px}
+.blk h3{font-size:16px;margin:0 0 8px;font-weight:600}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row input[type=text]{height:36px;border:1px solid var(--rule);border-radius:6px;padding:0 9px;flex:1;min-width:120px;font-size:15px}
+table.kit{width:100%;border-collapse:collapse;font-size:13.5px}
+table.kit td,table.kit th{padding:5px 4px;border-bottom:1px solid var(--rule);text-align:left}
+table.kit th{color:var(--muted);font-weight:600;font-size:12.5px}
+table.kit tr{cursor:pointer}
+table.kit tr:hover{background:#fafaf8}
+table.kit tr.on{background:var(--sel)}
+.filters{display:flex;gap:10px;flex-wrap:wrap;font-size:13px;margin-bottom:6px}
+.filters label{display:flex;align-items:center;gap:4px;white-space:nowrap}
+.exp{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.note{font-size:13px;color:var(--muted)}
+.saved{font-size:12.5px;color:var(--muted);margin-left:auto}
+details summary{cursor:pointer;color:var(--muted);font-size:13px}
+pre.log{white-space:pre-wrap;font-size:12px;background:var(--field);padding:8px;border-radius:6px;max-height:180px;overflow:auto}
+.kitpin{width:16px;height:16px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1.5px rgba(0,0,0,.55),0 1px 3px rgba(0,0,0,.35)}
+.kitpin.sel{box-shadow:0 0 0 3px var(--acc),0 1px 3px rgba(0,0,0,.35)}
+.kitpin.ver::after{content:"";position:absolute;inset:3px;border-radius:50%;background:#fff}
+.cp{width:22px;height:22px;border-radius:50%;background:var(--acc);color:#fff;font:700 13px Barlow,sans-serif;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4)}
+.popup label{display:block;font-size:12px;color:var(--muted);margin-top:6px}
+.popup select,.popup input{width:100%;height:32px;border:1px solid var(--rule);border-radius:5px;padding:0 6px}
+.popup .row{margin-top:8px}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid var(--rule);border-top-color:var(--acc);border-radius:50%;animation:sp 1s linear infinite;vertical-align:-1px;margin-right:4px}
+@keyframes sp{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.spin{animation:none}}
+@media(max-width:1100px){main{grid-template-columns:230px minmax(0,1fr) 320px}}
+@media(max-width:860px){body{display:block;height:auto}main{display:block}aside,section.detail{border:0;max-height:none}.list{max-height:230px;overflow:auto}#map,.sheetwrap{height:62vh}.views.split{grid-template-columns:minmax(0,1fr)}.upl input[type=text]{width:100%}}
+</style>
+</head>
+<body>
+<header>
+<h1>FibreLocate</h1>
+<span class="health" id="health">Connecting…</span>
+<span class="grow"></span>
+<div class="upl">
+<input type="text" id="hint" placeholder="Town or postcode (optional)" aria-label="Town or postcode hint">
+<input type="file" id="file" multiple accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.dxf" hidden>
+<button class="btn pri" id="upbtn" type="button">Upload drawings</button>
+</div>
+</header>
+<main>
+<aside class="list" id="listpane">
+<div class="pad" style="display:flex;align-items:center;gap:8px"><h2 style="margin:0">Drawings</h2><span class="grow"></span><button class="btn sm" id="expall" type="button" title="All located drawings in one GeoPackage">Export all</button></div>
+<div id="jobs"></div>
+</aside>
+<section class="stage">
+<div class="tabs">
+<button class="chip" data-v="map" aria-pressed="true" type="button">Map</button>
+<button class="chip" data-v="sheet" aria-pressed="false" type="button">Sheet</button>
+<button class="chip" data-v="split" aria-pressed="false" type="button">Side by side</button>
+<label class="op" id="opwrap">Drawing overlay <input type="range" id="op" min="0" max="100" value="55" aria-label="Drawing overlay opacity"></label>
+</div>
+<div id="banner"></div>
+<div class="views" id="views">
+<div id="map"></div>
+<div class="sheetwrap" id="sheetwrap" hidden><div class="sheetbar"><button class="btn sm" id="zin" type="button" aria-label="Zoom in">+</button><button class="btn sm" id="zout" type="button" aria-label="Zoom out">−</button></div><div class="sheet" id="sheet"><img id="sheetimg" alt="Drawing sheet"><svg id="sheetsvg"></svg></div></div>
+</div>
+<div class="empty" id="empty">
+<div class="drop"><div class="big">Drop fibre drawings here</div><p>PDF (including multi-page design packs), scanned JPG / PNG / TIF, or CAD DXF. No coordinates needed: FibreLocate reads the street names, finds the place on the Ordnance Survey map, and locks the drawing to the roads.</p><button class="btn pri" type="button" onclick="document.getElementById('file').click()">Choose files</button></div>
+</div>
+</section>
+<section class="detail" id="detail"><div class="pad note">Select a drawing to review it.</div></section>
+</main>
+<script src="/static/vendor/leaflet.js"></script>
+<script>
+{
+const COL={CAB:'#7b2cbf',CH:'#d62828',POLE:'#1d4ed8',SC:'#c026d3',DP:'#15803d'};
+const NAME={CAB:'Cabinet',CH:'Chamber',POLE:'Pole',SC:'Splice closure',DP:'Distribution point',UG:'Underground route',OH:'Overhead route'};
+const BANDCOL={High:'#0f766e',Medium:'#b45309',Low:'#9ca3af',Unverified:'#b42318',Added:'#14161a'};
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const $=id=>document.getElementById(id);
+let jobs=[],sel=null,cur=null,view='map',dirty=false,saveT=null,manual=null,addMode=false,selFid=null,zoom=1;
+const filt={types:new Set(Object.keys(COL)),bands:new Set(['High','Medium','Low','Unverified','Added'])};
+// ---------- map ----------
+const map=L.map('map',{zoomControl:true,preferCanvas:false}).setView([52.6,-1.5],7);
+map.attributionControl.addAttribution('Positions: contains OS data © Crown copyright and database right 2026');
+const osm=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:20,maxNativeZoom:19,attribution:'© OpenStreetMap contributors'}).addTo(map);
+const light=L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{maxZoom:20,attribution:'© OpenStreetMap contributors © CARTO'});
+L.control.layers({'OpenStreetMap':osm,'Light':light},{}, {position:'topright'}).addTo(map);
+L.control.scale({imperial:false}).addTo(map);
+let overlay=null,kitLayer=L.layerGroup().addTo(map),routeLayer=L.layerGroup().addTo(map),cpLayer=L.layerGroup().addTo(map);
+const markers=new Map();
+// ---------- health ----------
+async function health(){
+ try{const h=await (await fetch('/api/health')).json();
+  if(h.ready){$('health').innerHTML='<b>Ready</b> · national reference map: '+h.reference.streets.toLocaleString()+' streets, '+h.reference.postcodes.toLocaleString()+' postcodes'+(h.queued?' · '+h.queued+' queued':'');$('upbtn').disabled=false}
+  else if(h.error){$('health').innerHTML='<b>Startup problem:</b> '+esc(h.error)}
+  else{$('health').innerHTML='<span class="spin"></span><b>Preparing the national map</b> (one-off): '+esc((h.boot.slice(-1)[0]||'').slice(9));$('upbtn').disabled=true;setTimeout(health,4000)}
+ }catch(e){$('health').textContent='Server not reachable';setTimeout(health,5000)}
+}
+// ---------- upload ----------
+$('upbtn').onclick=()=>$('file').click();
+$('file').onchange=e=>upload(e.target.files);
+document.addEventListener('dragover',e=>{e.preventDefault()});
+document.addEventListener('drop',e=>{e.preventDefault();if(e.dataTransfer.files.length)upload(e.dataTransfer.files)});
+async function upload(files){
+ const fd=new FormData();for(const f of files)fd.append('files',f);fd.append('hint',$('hint').value||'');
+ $('upbtn').disabled=true;$('upbtn').textContent='Uploading…';
+ try{const r=await fetch('/api/jobs',{method:'POST',body:fd});const j=await r.json();if(!r.ok)throw new Error(j.detail||'upload failed');
+  await loadJobs();if(j[0])select(j[0].id)}catch(e){banner('Upload failed: '+e.message,'warn')}
+ $('upbtn').disabled=false;$('upbtn').textContent='Upload drawings';$('file').value='';
+}
+// ---------- jobs ----------
+async function loadJobs(){
+ jobs=await (await fetch('/api/jobs')).json();
+ $('jobs').innerHTML=jobs.length?jobs.map(m=>{
+  const st=m.status==='running'||m.status==='queued'?'<span class="spin"></span>'+esc(m.step||m.status):(m.near?'near '+esc(m.near.name):'');
+  const pg=m.n_pages>1?' · sheet '+(m.page+1)+' of '+m.n_pages:'';
+  return '<div class="job'+(m.id===sel?' on':'')+'" data-id="'+m.id+'" tabindex="0"><div class="f">'+esc(m.file)+pg+'</div><div class="s"><span class="pill '+esc(m.status)+'">'+esc(label(m.status))+'</span> '+st+(m.n_elements!=null&&m.status!=='running'?' · '+m.n_elements+' items':'')+(m.edited?' · edited':'')+'</div></div>'}).join(''):'<div class="pad note">No drawings yet. Upload a PDF, scan or DXF.</div>';
+ $('empty').hidden=!!jobs.length;$('views').hidden=!jobs.length;
+ const busy=jobs.some(m=>m.status==='queued'||m.status==='running');
+ if(sel){const m=jobs.find(x=>x.id===sel);if(m&&cur&&m.finished&&cur.meta.finished!==m.finished&&m.status!=='running'&&m.status!=='queued')select(sel,true);else if(m&&(m.status==='running'||m.status==='queued'))renderPending(m)}
+ if(busy)setTimeout(loadJobs,1800);
+}
+const label=s=>({located:'Located',uncertain:'Uncertain',failed:'Not located',error:'Error',queued:'Queued',running:'Working'})[s]||s;
+$('jobs').addEventListener('click',e=>{const d=e.target.closest('.job');if(d)select(d.dataset.id)});
+$('jobs').addEventListener('keydown',e=>{if(e.key==='Enter'){const d=e.target.closest('.job');if(d)select(d.dataset.id)}});
+async function select(id,keepView){
+ if(dirty)await save();
+ sel=id;try{history.replaceState(null,'','#'+id)}catch(e){}manual=null;addMode=false;selFid=null;cpLayer.clearLayers();
+ for(const d of document.querySelectorAll('.job'))d.classList.toggle('on',d.dataset.id===id);
+ cur=await (await fetch('/api/jobs/'+id)).json();
+ const m=cur.meta;
+ if(m.status==='queued'||m.status==='running'){renderPending(m);setTimeout(loadJobs,1500);return}
+ drawMap(!keepView);drawSheet();renderDetail();banner('');
+}
+function renderPending(m){
+ $('detail').innerHTML='<div class="pad"><h2>'+esc(m.file)+'</h2><p><span class="spin"></span>'+esc(m.step||'Waiting')+'</p><p class="note">Typical time: under a minute per sheet.</p></div>';
+}
+// ---------- map drawing ----------
+function features(){return (cur&&cur.features&&cur.features.features)||[]}
+function drawMap(fit){
+ kitLayer.clearLayers();routeLayer.clearLayers();markers.clear();
+ if(overlay){map.removeLayer(overlay);overlay=null}
+ const m=cur.meta;
+ if(m.overlay){overlay=L.imageOverlay('/api/jobs/'+m.id+'/overlay.png?t='+(m.finished||0),m.overlay.bounds,{opacity:$('op').value/100,interactive:false}).addTo(map)}
+ for(const f of features()){
+  const p=f.properties;
+  if(f.geometry.type==='LineString'){
+   if(p.deleted)continue;
+   L.polyline(f.geometry.coordinates.map(c=>[c[1],c[0]]),{color:p.type==='OH'?'#2563eb':'#ea580c',weight:3,opacity:.85,dashArray:p.type==='OH'?'6 5':null}).addTo(routeLayer);continue}
+  if(p.deleted||!filt.types.has(p.type)||!filt.bands.has(p.band))continue;
+  const mk=L.marker([f.geometry.coordinates[1],f.geometry.coordinates[0]],{draggable:true,icon:pin(p),title:(p.id||NAME[p.type])}).addTo(kitLayer);
+  mk.on('click',()=>{selectFid(p.fid,false);mk.bindPopup(popup(f),{maxWidth:240}).openPopup()});
+  mk.on('dragend',()=>{const ll=mk.getLatLng();f.geometry.coordinates=[+ll.lng.toFixed(7),+ll.lat.toFixed(7)];p.moved=true;p.verified=true;p.band=p.band==='Unverified'?'Added':p.band;touch();mk.setIcon(pin(p));renderKit()});
+  markers.set(p.fid,mk);
+ }
+ if(fit){const b=m.overlay?L.latLngBounds(m.overlay.bounds):null;const pts=features().filter(f=>f.geometry.type==='Point').map(f=>[f.geometry.coordinates[1],f.geometry.coordinates[0]]);
+  const bb=b||(pts.length?L.latLngBounds(pts):null);if(bb)map.fitBounds(bb.pad(0.05))}
+ setTimeout(()=>map.invalidateSize(),50);
+}
+function pin(p){return L.divIcon({className:'',iconSize:[16,16],iconAnchor:[8,8],html:'<div class="kitpin'+(p.verified?' ver':'')+(p.fid===selFid?' sel':'')+'" style="position:relative;background:'+(COL[p.type]||'#333')+'"></div>'})}
+function popup(f){
+ const p=f.properties;
+ const div=document.createElement('div');div.className='popup';
+ div.innerHTML='<b>'+esc(NAME[p.type]||p.type)+(p.id?' '+esc(p.id):'')+'</b><div class="note">Confidence: '+esc(p.band)+(p.local_residual_m!=null?' · local fit '+p.local_residual_m+' m':'')+(p.inferred?' · inferred from label':'')+'</div>'+(p.loc_text?'<div class="note">'+esc(p.loc_text)+'</div>':'')+
+  '<label>Type</label><select>'+Object.keys(COL).map(t=>'<option value="'+t+'"'+(t===p.type?' selected':'')+'>'+NAME[t]+'</option>').join('')+'</select>'+
+  '<label>Network ID</label><input type="text" value="'+esc(p.id||'')+'">'+
+  '<div class="row"><button class="btn sm" data-a="ver" type="button">'+(p.verified?'Verified ✓':'Mark verified')+'</button><button class="btn sm" data-a="del" type="button">Delete</button></div>';
+ div.querySelector('select').onchange=e=>{p.type=e.target.value;p.edited=true;touch();refresh()};
+ div.querySelector('input').onchange=e=>{p.id=e.target.value.trim()||null;p.edited=true;touch();renderKit()};
+ div.querySelector('[data-a=ver]').onclick=()=>{p.verified=!p.verified;touch();refresh();map.closePopup()};
+ div.querySelector('[data-a=del]').onclick=()=>{p.deleted=true;touch();map.closePopup();refresh()};
+ return div;
+}
+function refresh(){drawMap(false);drawSheet();renderKit()}
+$('op').oninput=e=>{if(overlay)overlay.setOpacity(e.target.value/100)};
+map.on('click',e=>{
+ if(manual){manualMapClick(e.latlng);return}
+ if(addMode){const fc=cur.features;const fid=Math.max(-1,...fc.features.map(f=>f.properties.fid??-1))+1;
+  fc.features.push({type:'Feature',geometry:{type:'Point',coordinates:[+e.latlng.lng.toFixed(7),+e.latlng.lat.toFixed(7)]},properties:{type:'CH',id:null,band:'Added',confidence:1,verified:true,added:true,fid}});
+  addMode=false;map.getContainer().style.cursor='';touch();refresh();const mk=markers.get(fid);if(mk)mk.fire('click')}
+});
+// ---------- sheet ----------
+function drawSheet(){
+ const m=cur.meta;const img=$('sheetimg');
+ if(!m.preview){$('sheet').hidden=true;return}
+ $('sheet').hidden=false;img.src='/api/jobs/'+m.id+'/preview.jpg';img.width=m.preview[0];img.height=m.preview[1];
+ const svg=$('sheetsvg');svg.setAttribute('viewBox','0 0 '+m.preview[0]+' '+m.preview[1]);
+ let h='';
+ for(const f of features()){const p=f.properties;if(f.geometry.type!=='Point'||!p.px||p.deleted)continue;
+  h+='<circle cx="'+p.px[0]+'" cy="'+p.px[1]+'" r="'+(p.fid===selFid?16:11)+'" fill="none" stroke="'+(p.fid===selFid?'#d9481f':(COL[p.type]||'#333'))+'" stroke-width="'+(p.fid===selFid?4:2.5)+'"/>'}
+ if(manual)manual.pairs.forEach((q,i)=>{if(q.px)h+='<circle cx="'+q.px[0]+'" cy="'+q.px[1]+'" r="13" fill="#d9481f" stroke="#fff" stroke-width="3"/><text x="'+q.px[0]+'" y="'+(q.px[1]+5)+'" text-anchor="middle" font-size="15" font-weight="700" fill="#fff">'+(i+1)+'</text>'});
+ svg.innerHTML=h;applyZoom();
+}
+function applyZoom(){const m=cur&&cur.meta;if(!m||!m.preview)return;const s=$('sheet');s.style.width=m.preview[0]*zoom+'px';s.style.height=m.preview[1]*zoom+'px';$('sheetimg').style.width=m.preview[0]*zoom+'px';$('sheetimg').style.height=m.preview[1]*zoom+'px'}
+$('zin').onclick=()=>{zoom=Math.min(4,zoom*1.4);applyZoom()};$('zout').onclick=()=>{zoom=Math.max(.25,zoom/1.4);applyZoom()};
+$('sheetimg').addEventListener('click',e=>{
+ if(!manual)return;const r=e.target.getBoundingClientRect();const px=[(e.clientX-r.left)/zoom,(e.clientY-r.top)/zoom];
+ const open=manual.pairs.find(q=>!q.px);if(open)open.px=px;else manual.pairs.push({px});drawSheet();renderManual();
+});
+// ---------- views ----------
+for(const b of document.querySelectorAll('.tabs .chip'))b.onclick=()=>setView(b.dataset.v);
+function setView(v){view=v;for(const b of document.querySelectorAll('.tabs .chip'))b.setAttribute('aria-pressed',String(b.dataset.v===v));
+ $('map').hidden=v==='sheet';$('sheetwrap').hidden=v==='map';$('views').classList.toggle('split',v==='split');$('opwrap').style.visibility=v==='sheet'?'hidden':'visible';
+ if(v!=='map'&&zoom===1&&cur&&cur.meta.preview){const w=$('sheetwrap').clientWidth||600;zoom=Math.min(1,(w-20)/cur.meta.preview[0]);applyZoom()}
+ setTimeout(()=>map.invalidateSize(),60)}
+// ---------- detail panel ----------
+function renderDetail(){
+ const m=cur.meta,r=cur.result||{};
+ const els=features().filter(f=>f.geometry.type==='Point'&&!f.properties.deleted);
+ const bands={};for(const f of els)bands[f.properties.band]=(bands[f.properties.band]||0)+1;
+ const tot=els.length||1;
+ const st=m.status;
+ let head='<div class="pad"><h2 style="overflow-wrap:anywhere">'+esc(m.file)+(m.n_pages>1?' · sheet '+(m.page+1):'')+'</h2><span class="pill '+esc(st)+'">'+esc(label(st))+'</span>'+(m.near?' <span class="note">near '+esc(m.near.name)+'</span>':'')+
+ (st==='failed'?'<p class="note">'+esc(r.reason||m.reason||'Could not find a consistent position.')+' Add a town or postcode below, or fix it by hand.</p>':'')+
+ (st==='uncertain'?'<p class="note">The best pose failed the self-check (street labels don\'t sit on their streets). Treat positions as unverified: add a hint or fix by hand.</p>':'')+
+ (st==='error'?'<p class="note">'+esc(m.error)+'</p>':'');
+ const kv=[];
+ if(r.drawing_type==='schematic')kv.push(['Drawing type','Schematic (placed from labels)']);
+ else if(r.model)kv.push(['Fit',r.model]);
+ if(r.labels_matched!=null&&r.drawing_type!=='schematic')kv.push(['Street labels agreeing',(r.labels_agreeing??0)+' of '+r.labels_matched]);
+ if(r.implied_scale)kv.push(['Scale read',r.implied_scale===1?'1:1 CAD units':'1:'+r.implied_scale]);
+ if(r.rotation_deg!=null)kv.push(['Sheet rotation',r.rotation_deg+'°']);
+ if(r.median_residual_m!=null)kv.push(['Fit to roads, median',r.median_residual_m+' m']);
+ if(r.timings_s)kv.push(['Time',r.timings_s.total+' s']);
+ head+='<dl class="kv">'+kv.map(k=>'<dt>'+esc(k[0])+'</dt><dd title="'+esc(k[1])+'">'+esc(k[1])+'</dd>').join('')+'</dl>';
+ head+='<div class="note">'+els.length+' items · confidence</div><div class="bars">'+['High','Medium','Low','Unverified','Added'].map(b=>bands[b]?'<i style="width:'+(bands[b]/tot*100)+'%;background:'+BANDCOL[b]+'" title="'+b+': '+bands[b]+'"></i>':'').join('')+'</div><div class="legendrow">'+['High','Medium','Low','Unverified','Added'].filter(b=>bands[b]).map(b=>'<span><i class="dot" style="background:'+BANDCOL[b]+'"></i>'+b+' '+bands[b]+'</span>').join('')+'</div></div>';
+ const kit='<div class="blk"><div class="row" style="margin-bottom:6px"><h3 style="margin:0">Network kit</h3><span class="saved" id="saved">'+(m.edited?'Edits saved':'')+'</span></div>'+
+ '<div class="filters">'+Object.keys(COL).map(t=>'<label><input type="checkbox" data-t="'+t+'"'+(filt.types.has(t)?' checked':'')+'><i class="dot" style="background:'+COL[t]+'"></i>'+NAME[t]+'</label>').join('')+'</div>'+
+ '<div class="row" style="margin-bottom:8px"><button class="btn sm" id="addkit" type="button">Add missing item</button><button class="btn sm" id="verall" type="button">Verify all High</button></div><div id="kit"></div></div>';
+ const fix='<div class="blk"><h3>Wrong place, or not found?</h3><div class="row"><input type="text" id="rhint" placeholder="Town, village or postcode" value="'+esc((m.hints||[]).join('; '))+'"><button class="btn sm" id="rerun" type="button">Re-run</button></div>'+
+ (m.preview&&r.drawing_type!=='schematic'?'<div class="row" style="margin-top:8px"><button class="btn sm" id="manual" type="button">Fix position by hand</button><span class="note">click 2 to 4 matching points</span></div>':'')+'<div id="manualbox"></div><p class="note" style="margin:8px 0 0">Re-running replaces your edits.</p></div>';
+ const exp='<div class="blk"><h3>Export</h3><div class="exp">'+[['geojson','GeoJSON'],['gpkg','GeoPackage'],['shp','Shapefile'],['kml','Google Earth (KML)'],['csv','CSV (points)'],['dxf','CAD (DXF, BNG)']].map(e=>'<button class="btn sm" data-x="'+e[0]+'" type="button">'+e[1]+'</button>').join('')+
+ (m.overlay?'<button class="btn sm" data-x="image" type="button" style="grid-column:1/-1">Georeferenced drawing (PNG + world file)</button>':'')+'</div><p class="note" style="margin:8px 0 0">Coordinates in WGS84 and British National Grid; includes your edits. Deleted items are left out.</p></div>';
+ const info='<div class="blk">'+(r.legend_learned&&r.legend_learned.length?'<div class="note">Legend learned from the sheet: '+r.legend_learned.map(e=>esc(e.label)).join('; ')+'</div>':'')+
+ ((r.notes||[]).length?'<div class="note" style="margin-top:6px">'+(r.notes||[]).map(esc).join(' ')+'</div>':'')+
+ '<details style="margin-top:8px"><summary>Processing log</summary><pre class="log">'+esc((r.log||[]).join('\n'))+'</pre></details>'+
+ '<div class="row" style="margin-top:10px"><button class="btn sm" id="del" type="button">Remove drawing</button></div></div>';
+ $('detail').innerHTML=head+(els.length||st==='located'||st==='uncertain'?kit:'')+fix+(cur.features&&cur.features.features.length?exp:'')+info;
+ renderKit();
+ for(const c of document.querySelectorAll('.filters input'))c.onchange=()=>{c.checked?filt.types.add(c.dataset.t):filt.types.delete(c.dataset.t);refresh()};
+ const add=$('addkit');if(add)add.onclick=()=>{addMode=true;setView(view==='sheet'?'map':view);map.getContainer().style.cursor='crosshair';banner('Click the map where the missing item is.','info')};
+ const va=$('verall');if(va)va.onclick=()=>{for(const f of features())if(f.properties.band==='High')f.properties.verified=true;touch();refresh()};
+ $('rerun').onclick=async()=>{await fetch('/api/jobs/'+m.id+'/rerun',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hint:$('rhint').value})});await loadJobs();select(m.id)};
+ const mb=$('manual');if(mb)mb.onclick=startManual;
+ for(const b of document.querySelectorAll('[data-x]'))b.onclick=async()=>{if(dirty)await save();window.location.href='/api/jobs/'+m.id+'/export/'+b.dataset.x};
+ $('del').onclick=async()=>{if(!window.confirm||true){await fetch('/api/jobs/'+m.id,{method:'DELETE'});sel=null;cur=null;$('detail').innerHTML='<div class="pad note">Removed.</div>';kitLayer.clearLayers();routeLayer.clearLayers();if(overlay){map.removeLayer(overlay);overlay=null}loadJobs()}};
+}
+function renderKit(){
+ const k=$('kit');if(!k)return;
+ const rows=features().filter(f=>f.geometry.type==='Point'&&!f.properties.deleted&&filt.types.has(f.properties.type));
+ k.innerHTML=rows.length?'<table class="kit"><thead><tr><th>Type</th><th>ID</th><th>Confidence</th><th></th></tr></thead><tbody>'+rows.map(f=>{const p=f.properties;return '<tr data-fid="'+p.fid+'" class="'+(p.fid===selFid?'on':'')+'"><td><i class="dot" style="background:'+(COL[p.type]||'#333')+'"></i>'+esc(NAME[p.type]||p.type)+'</td><td>'+esc(p.id||'–')+'</td><td style="color:'+(BANDCOL[p.band]||'#333')+'">'+esc(p.band)+'</td><td>'+(p.verified?'✓':'')+'</td></tr>'}).join('')+'</tbody></table>':'<div class="note">No items match the filter.</div>';
+ for(const tr of k.querySelectorAll('tr[data-fid]'))tr.onclick=()=>selectFid(+tr.dataset.fid,true);
+ const s=$('saved');if(s&&dirty)s.textContent='Saving…';
+}
+function selectFid(fid,pan){
+ selFid=fid;const mk=markers.get(fid);
+ if(mk&&pan){map.panTo(mk.getLatLng());mk.fire('click')}
+ for(const [k,m] of markers){const f=features().find(x=>x.properties.fid===k);if(f)m.setIcon(pin(f.properties))}
+ drawSheet();for(const tr of document.querySelectorAll('tr[data-fid]'))tr.classList.toggle('on',+tr.dataset.fid===fid);
+}
+// ---------- edits ----------
+function touch(){dirty=true;clearTimeout(saveT);saveT=setTimeout(save,900);const s=$('saved');if(s)s.textContent='Saving…'}
+async function save(){if(!cur||!dirty)return;dirty=false;try{await fetch('/api/jobs/'+cur.meta.id+'/features',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(cur.features)});const s=$('saved');if(s)s.textContent='Edits saved'}catch(e){dirty=true}}
+window.addEventListener('beforeunload',()=>{if(dirty)navigator.sendBeacon&&save()});
+// ---------- manual control points ----------
+function startManual(){manual={pairs:[]};setView('split');banner('Click a point on the sheet (left), then the same point on the map (right). Road junctions work best. Add 2 to 4 pairs, then Apply.','info');renderManual();drawSheet()}
+function manualMapClick(ll){const open=manual.pairs.find(q=>q.px&&!q.ll);if(!open){banner('Click the sheet first, then the map.','info');return}open.ll=ll;renderManual()}
+function renderManual(){
+ cpLayer.clearLayers();
+ manual&&manual.pairs.forEach((q,i)=>{if(q.ll)L.marker(q.ll,{icon:L.divIcon({className:'',iconSize:[22,22],iconAnchor:[11,11],html:'<div class="cp">'+(i+1)+'</div>'})}).addTo(cpLayer)});
+ const box=$('manualbox');if(!box)return;
+ if(!manual){box.innerHTML='';return}
+ const done=manual.pairs.filter(q=>q.px&&q.ll).length;
+ box.innerHTML='<p class="note" style="margin:8px 0 4px">'+done+' pair'+(done===1?'':'s')+' set'+(manual.pairs.some(q=>q.px&&!q.ll)?' · now click the map':'')+'</p><div class="row"><button class="btn sm pri" id="mapply" type="button"'+(done<2?' disabled':'')+'>Apply</button><button class="btn sm" id="mundo" type="button">Undo last</button><button class="btn sm" id="mcancel" type="button">Cancel</button></div>';
+ $('mapply').onclick=async()=>{const pairs=manual.pairs.filter(q=>q.px&&q.ll).map(q=>({px:q.px,lat:q.ll.lat,lng:q.ll.lng}));const id=cur.meta.id;manual=null;cpLayer.clearLayers();banner('');
+  await fetch('/api/jobs/'+id+'/manual',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pairs})});await loadJobs();select(id)};
+ $('mundo').onclick=()=>{const q=manual.pairs[manual.pairs.length-1];if(q){if(q.ll)delete q.ll;else manual.pairs.pop()}renderManual();drawSheet()};
+ $('mcancel').onclick=()=>{manual=null;cpLayer.clearLayers();banner('');renderManual();drawSheet()};
+}
+function banner(t,kind){$('banner').innerHTML=t?'<div class="banner '+(kind||'')+'">'+esc(t)+'</div>':''}
+$('expall').onclick=()=>{window.location.href='/api/export/gpkg'};
+window.addEventListener('hashchange',()=>{const h=location.hash.slice(1);if(h&&h!==sel)select(h)});
+health();loadJobs().then(()=>{const h=location.hash.slice(1);if(h&&jobs.some(m=>m.id===h))select(h);else if(jobs[0])select(jobs[0].id)});
+}
+</script>
+</body>
+</html>
