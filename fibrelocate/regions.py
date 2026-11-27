@@ -100,6 +100,9 @@ _ROUTE_PATTERNS = [
     (re.compile(r"^(?:CR|C R)\s*(\d{1,4}[A-Z]?)\b(.*)$"), "COUNTY {}"),
     (re.compile(r"^(?:STATE\s*(?:RTE|RT|ROUTE|HWY|HIGHWAY|RD|ROAD)?|NJ|N J|SR|RTE|RT|ROUTE|HWY|HIGHWAY)\s*(\d{1,3}[A-Z]?)\b(.*)$"),
      "ROUTE {}"),
+    # any state's own highways: "NC Highway 16", "WI-73", "TX SH 6", "PA RT 100"
+    (re.compile(r"^(?:A[KLRZ]|C[AT]|DE|FL|GA|HI|I[ADLN]|K[SY]|LA|M[ADEINOST]|N[CDEHMVY]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[AT]|W[AIVY])"
+                r"\s*(?:STATE\s*)?(?:HWY|HIGHWAY|RTE|RT|ROUTE|SR|SH)?\s*(\d{1,3}[A-Z]?)\b(.*)$"), "ROUTE {}"),
 ]
 
 

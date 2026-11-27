@@ -65,6 +65,12 @@ def street_observations(R, texts):
         if R.region == "us" and (_US_STATE_NAMES.get(s.upper().strip(" .,")) or re.search(r"\b(COUNTY|PARISH|BOROUGH)\s*$", s, re.I)):
             continue                                   # title-block geography, not a street label
         m = R.match_street(s, limit=3, cutoff=84)
+        # a near-miss match is only trusted for a wordy name with no numbers in it ("(2-LANE)" is not "2ND LANE",
+        # "MEDIAN" is not "MERIDIAN")
+        if any(c.isdigit() for c in s) or letters < 9:
+            m = [x for x in m if x[1] >= 97]
+        else:
+            m = [x for x in m if x[1] >= 97 or not any(c.isdigit() for c in x[0])]
         if not m:
             continue
         # an exact name match makes the near-miss alternatives noise; otherwise keep close runners-up
@@ -550,9 +556,9 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     if held:
         log.append(f"scale held at the stated 1:{ir.scale_hint}")
     log.append(f"self-check: {best['lc']:.0%} of matched street labels sit on their street under the final pose")
-    lc_ok = best["lc"] >= (0.6 if len(obs) >= 4 else 0.5)
+    lc_ok = best["lc"] >= 0.75                         # real sheets: 60% of labels on their streets is a wrong pose
     ge0 = geo_error(best["H"], anchors)
-    if ge0 is not None and ge0 < 25 and best["lc"] >= 0.4:
+    if ge0 is not None and ge0 < 25 and best["lc"] >= 0.5:
         lc_ok = True                                   # a written coordinate agrees closely: that outranks stray labels
     # Inliers measure how much of the DRAWING fits the reference; base maps full of parcel lines, notes and other
     # linework the reference doesn't have score low even when the fit is right. Coverage measures how much of the
@@ -565,6 +571,9 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     if len(obs) >= 2 and ac < 0.5:
         status = "uncertain"
         log.append(f"direction check: only {ac:.0%} of the street labels run along their street")
+    if cov < 0.25 and best["hyp"]["nlab"] <= 3:
+        status = "uncertain"                           # two or three names and almost none of the map's roads drawn: a
+        log.append("coverage check: too few of the map's roads appear on the sheet for so few street names")  # vicinity sketch
     sc_ok = stated_scale_ok(ir, best["H"])
     if sc_ok is False:
         status = "uncertain"

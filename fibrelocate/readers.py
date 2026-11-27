@@ -58,6 +58,9 @@ class SheetIR:
     notes: list = field(default_factory=list)
     timings: dict = field(default_factory=dict)
     image: np.ndarray | None = None
+    non_plan: str = ""                               # the sheet's own title, when it says notes / details / legend
+    callouts: list = field(default_factory=list)     # handhole callout tables: dict(bbox px, fields)
+    px_mm: float = 0.0
     geo_points: list = field(default_factory=list)   # lat/long written on the sheet: dict(x, y (W), lat, lon)
     preview: np.ndarray | None = None        # RGB preview of the sheet for the UI
     A_prev2w: np.ndarray | None = None       # preview pixel -> W
@@ -123,6 +126,9 @@ def _title_info(panel_texts):
 # ---------------------------------------------------------------------------
 # OCR for rasters
 # ---------------------------------------------------------------------------
+NON_PLAN_TITLE = re.compile(r"\b(GENERAL NOTES|CONSTRUCTION NOTES|TYPICAL .*DETAILS?|DETAILS?\s*$|DETAILS?:|SYMBOLOGY|"
+                            r"LEGEND\s*$|TRAFFIC CONTROL|LANE CLOSURE|COVER SHEET|SHEET INDEX|BILL OF MATERIALS|"
+                            r"SPECIFICATIONS|EROSION CONTROL|PLACEMENT GUIDELINES)\b", re.I)
 LAT_RE = re.compile(r"\bLAT(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,2}\.\d{4,})", re.I)
 LON_RE = re.compile(r"\bLONG?(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,3}\.\d{4,})", re.I)
 PAIR_RE = re.compile(r"(?<![\d.])(-?\d{1,2}\.\d{4,})\s*[,/ ]\s*(-?\d{1,3}\.\d{4,})(?![\d.])")
@@ -577,6 +583,19 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
         panel_texts = ocr_panel(img, panel, px_mm)
         gray = cv2.cvtColor(img_wb, cv2.COLOR_RGB2GRAY)
         map_texts = spot_text(gray, fmask, px_mm)
+    if have_text_layer:
+        # CAD plots often draw street names as line-font strokes that never reach the PDF text layer: when the map
+        # has almost no wordy text of its own, read it by OCR as a scan would be
+        wordy = sum(1 for t in map_texts if not _inside(panel, t.cx, t.cy) and sum(c.isalpha() for c in t.text) >= 5
+                    and ":" not in t.text)
+        if wordy < 4:
+            try:
+                gray = cv2.cvtColor(img_wb, cv2.COLOR_RGB2GRAY)
+                ocr = spot_text(gray, fmask, px_mm, exclude_mask=_text_rect_mask(img.shape, map_texts, pad=0.4 * px_mm))
+                map_texts = map_texts + ocr
+                ocr_added = len(ocr)
+            except Exception:
+                ocr_added = 0
     timings["text"] = time.time() - t0
     t0 = time.time()
     title_lines, scale, schem = _title_info(panel_texts)
@@ -659,6 +678,20 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
                  unit_m=1.0 / px_mm / 1000.0, scale_hint=scale, is_schematic=schem, gray=gray_mode, timings=timings,
                  image=img_show)
     ir.geo_points = geo_points(map_texts + panel_texts)
+    # a sheet whose own title says it is notes, details, a legend or traffic control is not a plan to place
+    if have_text_layer:
+        big = sorted([t for t in texts_all if len(t.text.strip()) >= 8 and sum(c.isalpha() for c in t.text) >= 6],
+                     key=lambda t: -t.size)[:3]
+        for t in big:
+            if NON_PLAN_TITLE.search(t.text) and t.size >= 1.5 * float(np.median([x.size for x in texts_all])):
+                ir.non_plan = t.text.strip()
+                break
+    try:                                   # handhole callout tables (pixel coords; cy_img is the image-space row)
+        from . import callouts as _co
+        ir.callouts = _co.read_tables([t for t in map_texts if getattr(t, "source", "") != "route-ocr"], px_mm)
+    except Exception:
+        ir.callouts = []
+    ir.px_mm = px_mm
     if img_vec is not None:
         ir.notes.append("Aerial photo backdrop ignored when reading the linework.")
     if gray_mode:

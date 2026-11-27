@@ -31,11 +31,24 @@ def main():
     R = RefMap(ref)
     summary = []
     for page in pages:
-        res, ir = run(path, R, page=page - 1)
+        try:
+            res, ir = run(path, R, page=page - 1)
+        except Exception as ex:
+            summary.append(dict(page=page, status="error", error=f"{type(ex).__name__}: {ex}"))
+            continue
         st = res.get("status")
         row = dict(page=page, status=st, labels=res.get("labels_matched"), inliers=res.get("inlier_frac"),
                    resid=res.get("median_residual_m"), elements=len(res.get("elements", [])),
                    routes=len(res.get("routes", [])), spans=len(res.get("spans", [])))
+        import re as _re
+        g = [_re.search(r"sit (\d+) m", l) for l in res.get("log", []) if l.startswith("lat/long check")]
+        if g and g[0]:
+            row["latlong_err_m"] = int(g[0].group(1))
+        if res.get("callout_checks"):
+            row["dist_checks"] = f"{sum(c['ok'] for c in res['callout_checks'])}/{len(res['callout_checks'])}"
+        if res.get("callouts_read"):
+            row["tables"] = f"{res.get('callouts_linked', 0)}/{res['callouts_read']}"
+        row["scale"] = res.get("implied_scale")
         if res.get("H_w_to_world") is None or ir.preview is None:
             summary.append(row)
             continue

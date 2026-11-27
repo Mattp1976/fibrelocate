@@ -54,6 +54,18 @@ def assemble(ir, geo, result):
     """Turn a pose (W -> BNG) into elements, routes and confidence."""
     H = geo["H"]
     _attach_ids(ir, ir.symbols)
+    co_pairs = []
+    if getattr(ir, "callouts", None) and ir.symbols:
+        from . import callouts as _co
+        co_pairs, leaders = _co.link(ir.callouts, ir.symbols, ir.routes, ir.px_mm or 7.87)
+        if leaders:                                  # leader lines from a table to its handhole are not cable
+            ir.routes = [r for i, r in enumerate(ir.routes) if i not in leaders]
+        for ti, si, how in co_pairs:
+            f = ir.callouts[ti]["fields"]
+            ir.symbols[si]["id"] = f["id"]
+            ir.symbols[si]["callout"] = dict(f, linked_by=how)
+            if f.get("status"):
+                ir.symbols[si]["status"] = f["status"]
     P = np.array([[s["x"], s["y"]] for s in ir.symbols]) if ir.symbols else np.zeros((0, 2))
     Xw = apply(H, P) if len(P) else P
     conf = locate.element_confidence(ir, geo, Xw) if len(P) else []
@@ -65,12 +77,33 @@ def assemble(ir, geo, result):
             elems[-1]["status"] = s["status"]             # new / existing, from the legend wording
         if s.get("legend_label"):
             elems[-1]["legend_label"] = s["legend_label"]
+        if s.get("callout"):
+            elems[-1]["callout"] = s["callout"]
     if geo["status"] != "located":
         for e in elems:                       # pose failed its self-check: never present as reliable
             e["band"], e["confidence"] = "Unverified", min(e["confidence"], 0.05)
         result["notes"].append("Pose did not pass the self-check (street labels do not sit on their streets). "
                                "Coordinates are unverified and need human review.")
     routes = [dict(type=r["type"], coords=apply(H, r["coords"]).round(2).tolist()) for r in ir.routes]
+    # written distance to the next handhole against the distance between the two as placed on the map
+    checks = []
+    by_order = [e for e in elems if e.get("callout")]
+    for e in by_order:
+        c = e["callout"]
+        if c.get("next_ft") and str(c.get("next_on", "")).upper().startswith("THIS"):
+            others = [o for o in by_order if o is not e]
+            if not others:
+                continue
+            want = c["next_ft"] * 0.3048
+            o = min(others, key=lambda o: abs(math.hypot(o["x"] - e["x"], o["y"] - e["y"]) - want))
+            got = math.hypot(o["x"] - e["x"], o["y"] - e["y"])
+            checks.append(dict(from_id=e["id"], to_id=o["id"], written_ft=c["next_ft"], straight_line_ft=round(got / 0.3048, 1),
+                               ok=bool(0.6 * want <= got <= 1.08 * want)))
+    if checks:
+        result["callout_checks"] = checks
+    if getattr(ir, "callouts", None):
+        result["callouts_read"] = len(ir.callouts)
+        result["callouts_linked"] = len(co_pairs)
     if result.get("region") == "us":                 # export in the State Plane zone the drawing actually sits in
         from .regions import state_plane_for
         ctr = np.median(Xw, 0) if len(Xw) else apply(H, [np.mean(ir.frame_w, 0) if ir.frame_w is not None else
@@ -117,6 +150,10 @@ def run_sheet(ir, R, hints=None, progress=None):
                       elements=res.get("elements", []), routes=[], H_dcs_to_world=None, H_w_to_world=None)
         if res["status"] != "located":
             result["reason"] = res.get("reason")
+    elif getattr(ir, "non_plan", ""):
+        result.update(status="failed", drawing_type="not a plan", elements=[], routes=[], H_dcs_to_world=None,
+                      H_w_to_world=None, reason=f'This sheet is titled "{ir.non_plan}": notes or details, not a plan to place.')
+        result["notes"].append(result["reason"])
     else:
         geo = locate.georeference(R, ir, log, hints=hints, progress=progress)
         result["drawing_type"] = "map-based"
