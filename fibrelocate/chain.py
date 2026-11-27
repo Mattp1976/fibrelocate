@@ -340,6 +340,25 @@ def sequence_outliers(states, s):
     return bad, L
 
 
+def join_outliers(states, nxt, L):
+    """Placed sheets that do not meet either neighbour: two adjoining sheets share a match line, so their two
+    match-line labels land close together on the map (within a fraction of a sheet length; the labels sit a little
+    inside the cut). A sheet with a placed sheet on both sides and far from both is in the wrong place, or turned
+    round. A sheet with only one placed neighbour is left alone: one bad join does not say which sheet is wrong."""
+    if nxt is None or not L:
+        return []
+    gap = {}
+    for i, (a, b) in enumerate(zip(states[:-1], states[1:])):
+        if a["H"] is None or b["H"] is None or a["status"] != "located" or b["status"] != "located":
+            continue
+        ma = [m for m in a["matchlines"] if m["side"] == nxt]
+        mb = [m for m in b["matchlines"] if m["side"] == OPPOSITE[nxt]]
+        if ma and mb:
+            gap[i] = float(np.hypot(*(apply(a["H"], [ma[0]["p"]])[0] - apply(b["H"], [mb[0]["p"]])[0])))
+    thr = max(90.0, 0.5 * L)
+    return [i for i in range(1, len(states) - 1) if gap.get(i - 1, 0.0) > thr and gap.get(i, 0.0) > thr]
+
+
 def solve_set(R, irs, results, rerun, log=None):
     """Whole-set pass over a run of sheets already tried one by one.
     irs / results: per sheet, in order. rerun(ir) -> result places one sheet again (after its scale or prior changed).
@@ -369,29 +388,52 @@ def solve_set(R, irs, results, rerun, log=None):
         if not located:
             return states
         s = float(np.median([decompose_similarity(st["H"])[0] for st in located]))
-    # 2. sheets out of sequence are not trusted
-    prepare(states)
-    bad, L = sequence_outliers(states, s)
-    for i in bad:
-        states[i].update(status="uncertain", placed_by=None)
-        results[i]["status"] = "uncertain"
-        results[i].setdefault("notes", []).append("Placed away from the sheets either side of it in the set: not trusted.")
-        log.append(f"sheet {states[i]['page'] + 1}: out of sequence with its neighbours, set aside")
-    # 3. fill the gaps from placed neighbours, then let each filled sheet's own street names pin it
-    before = {i for i, st in enumerate(states) if st["status"] == "located"}
-    chain(R, states, log)
+    # 2. sheets out of sequence are not trusted; 3. the gaps are filled from placed neighbours.
+    # Done twice: a wrong sheet near the end of a run has too few placed neighbours to be caught until the gaps
+    # beside it are filled, and by then the sheets placed from it are wrong with it.
+    L = None
+    for rnd in range(2):
+        nxt = prepare(states)
+        bad, L_ = sequence_outliers(states, s)
+        L = L or L_
+        bad = sorted(set(bad) | set(join_outliers(states, nxt, L)))
+        if rnd and not bad:
+            break
+        for i in bad:
+            st = states[i]
+            if st.get("placed_by") == "adjoining sheet":       # second look: placed from a neighbour that was itself wrong
+                H0 = results[i].get("H_w_to_world")
+                st.update(status=results[i].get("status"), H=np.array(H0) if H0 is not None else None, placed_by=None)
+                st.pop("chain_fit", None)
+                log.append(f"sheet {st['page'] + 1}: placed from its neighbour but out of sequence, withdrawn")
+                continue
+            st.update(status="uncertain", placed_by=None)
+            results[i]["status"] = "uncertain"
+            results[i].setdefault("notes", []).append("Placed away from the sheets either side of it in the set: not trusted.")
+            log.append(f"sheet {st['page'] + 1}: out of sequence with its neighbours, set aside")
+        chain(R, states, log)
+    # then each filled sheet's own street names pin it
     for i, st in enumerate(states):
-        if i in before or st["status"] != "located":
+        if st["status"] != "located" or st.get("placed_by") != "adjoining sheet":
             continue
         ir = irs[i]
         c = apply(st["H"], [np.mean(ir.frame_w, 0) if ir.frame_w is not None else ir.base_pts.mean(0)])[0]
         ir.prior_xy = (float(c[0]), float(c[1]), 0.6 * (L or 200.0))
         res2 = rerun(ir)
+        turn = None
         if res2.get("status") == "located":
+            # a strip of straight road reads the same turned end for end: the street names cannot tell, the match
+            # line can. Its own names may refine the position, not turn the sheet round.
+            turn = abs(math.degrees(math.remainder(decompose_similarity(np.array(res2["H_w_to_world"]))[1]
+                                                   - decompose_similarity(st["H"])[1], 2 * math.pi)))
+        if turn is not None and turn <= 30.0:
             results[i] = res2
             st.update(H=np.array(res2["H_w_to_world"]), placed_by="adjoining sheet, then its own street names")
         else:
             st["chain_only"] = True
+            if turn is not None:
+                log.append(f"sheet {st['page'] + 1}: its own street names would turn it {turn:.0f} degrees from where the "
+                           f"match line puts it; kept as placed from its neighbour")
     # 4. coordinates printed beside a handhole pin a strip sheet along its road better than anything else on it
     nxt = prepare(states)
     for st, ir in zip(states, irs):

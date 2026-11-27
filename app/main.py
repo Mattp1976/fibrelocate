@@ -37,7 +37,9 @@ sys.path.insert(0, ROOT)
 from fibrelocate import __version__  # noqa: E402
 from fibrelocate import export as EX  # noqa: E402
 from fibrelocate.geom import apply  # noqa: E402
-from fibrelocate.pipeline import run_sheet, solve_manual, assemble, to_geojson, sheets, region_info  # noqa: E402
+from fibrelocate.pipeline import (run_sheet, solve_manual, assemble, to_geojson, sheets, region_info,  # noqa: E402
+                                  result_from_pose, demote, shift_result)
+from fibrelocate import chain  # noqa: E402
 from fibrelocate.regions import PROFILES, TYPE_NAMES, US_STATES  # noqa: E402
 from fibrelocate.readers import read_any  # noqa: E402
 
@@ -339,9 +341,25 @@ def near_place(R, xy):
     return dict(name=str(P["display"].iloc[i]), kind=str(P["kind"].iloc[i]), km=round(float(np.hypot(P['x'].iloc[i] - xy[0], P['y'].iloc[i] - xy[1])) / 1000, 1))
 
 
-def finish(jid, ir, result, R):
-    """Persist outputs: result, editable features, preview, overlay, summary."""
+def own_placement(result):
+    """How a sheet processed on its own was placed, in plain words (None if it was not placed)."""
+    if result.get("status") != "located":
+        return None
+    if result.get("drawing_type") == "schematic":
+        return dict(how="labels", short="from the place labels on it", text="Placed from the place labels on it (a schematic, not a scaled plan).")
+    if str(result.get("model", "")).startswith("manual"):
+        return dict(how="manual", short="from your control points", text="Placed from your control points.")
+    return dict(how="own", short="from its own street names", text="Placed from its own street names.")
+
+
+def finish(jid, ir, result, R, placed=None, **extra):
+    """Persist outputs: result, editable features, preview, overlay, summary.
+    placed: how the sheet was placed (dict(how, short, text, low_conf, ...)); worked out here for a sheet on its own."""
     d = os.path.join(JOBS, jid)
+    placed = placed or own_placement(result)
+    result["placement"] = placed
+    if placed and placed["text"] not in result.setdefault("notes", []):
+        result["notes"].append(placed["text"])
     Ai = np.linalg.inv(ir.A_prev2w) if ir.A_prev2w is not None else None
     # sheet positions of detected kit (preview pixels) for the sheet view
     if Ai is not None and result.get("drawing_type") == "map-based":
@@ -365,7 +383,20 @@ def finish(jid, ir, result, R):
     near = near_place(R, np.median([[e["x"], e["y"]] for e in els], 0)) if els else None
     update_meta(jid, status=result["status"], step="done", n_elements=len(els), bands=bands, near=near,
                 overlay=overlay, model=result.get("model"), drawing_type=result.get("drawing_type"),
-                finished=time.time(), edited=False, reason=result.get("reason"))
+                finished=time.time(), edited=False, reason=result.get("reason"), placed=placed, **extra)
+
+
+def save_ir(d, ir):
+    """Keep the sheet's reading for re-runs, hand fixes and the whole-set pass. The OCR hook is a function tied to
+    the full-size page image: it cannot be stored and is not kept."""
+    hook, ir.ocr_map = ir.ocr_map, None
+    try:
+        tmp = os.path.join(d, "ir.pkl.tmp")
+        with open(tmp, "wb") as f:
+            pickle.dump(ir, f)
+        os.replace(tmp, os.path.join(d, "ir.pkl"))
+    finally:
+        ir.ocr_map = hook
 
 
 def process(jid, kind, payload):
@@ -374,6 +405,9 @@ def process(jid, kind, payload):
     R = ensure_store(store_key(meta.get("region", "gb"), meta.get("state")))
     t0 = time.time()
     try:
+        own = os.path.join(d, "result_own.json")   # a new result for the sheet on its own replaces the one the set pass kept
+        if os.path.exists(own):
+            os.remove(own)
         if kind == "new":
             update_meta(jid, status="running", step="Reading the sheet", started=t0)
             ir = read_any(os.path.join(d, meta["stored"]), page_no=meta.get("page", 0))
@@ -381,13 +415,14 @@ def process(jid, kind, payload):
                 cv2.imwrite(os.path.join(d, "preview.jpg"), cv2.cvtColor(ir.preview, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
                 update_meta(jid, preview=[int(ir.preview.shape[1]), int(ir.preview.shape[0])])
             ir.image = None
-            with open(os.path.join(d, "ir.pkl"), "wb") as f:
-                pickle.dump(ir, f)
+            save_ir(d, ir)
             result = run_sheet(ir, R, meta.get("hints") or None,
                                progress=lambda s: update_meta(jid, step=s))
+            save_ir(d, ir)                       # with anything the locate step read by OCR: the set pass needs it
         else:
             with open(os.path.join(d, "ir.pkl"), "rb") as f:
                 ir = pickle.load(f)
+            update_meta(jid, user_fixed=(kind == "manual"))
             if kind == "rerun":
                 update_meta(jid, status="running", step="Re-running with your hint", hints=payload.get("hints"), started=t0)
                 result = run_sheet(ir, R, payload.get("hints") or None, progress=lambda s: update_meta(jid, step=s))
@@ -410,24 +445,247 @@ def process(jid, kind, payload):
         update_meta(jid, status="error", step="error", error=f"{type(ex).__name__}: {ex}")
 
 
+# ---------------------------------------------------------------------------
+# whole-set pass: the sheets of one uploaded file, checked and placed against each other
+# ---------------------------------------------------------------------------
+def set_path(sid):
+    if not sid or any(c not in "0123456789abcdef" for c in sid):
+        raise HTTPException(404, "no such set")
+    return os.path.join(JOBS, f"_set_{sid}.json")
+
+
+def new_set(sid, jobs, filename, region, state):
+    write_json(set_path(sid), dict(id=sid, jobs=jobs, file=filename, region=region, state=state, status="pending",
+                                   created=time.time()))
+
+
+def update_set(sid, **kw):
+    with LOCK:
+        rec = read_json(set_path(sid), {})
+        rec.update(kw)
+        write_json(set_path(sid), rec)
+        return rec
+
+
+def _same_pose(a, b):
+    if a is None or b is None:
+        return a is None and b is None
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return bool(np.allclose(a / a[2, 2], b / b[2, 2], rtol=0, atol=1e-3))
+
+
+SET_ASIDE = "Set aside: its own street names put it out of sequence with the sheets either side of it, so this position is not trusted."
+
+
+def set_placement(st, ir, result, title_scale):
+    """How the whole-set pass left one sheet, in plain words: dict(how, short, text, low_conf, ...) or None."""
+    by = st.get("placed_by") or ""
+    frm = (st.get("chain_fit") or {}).get("from_page")
+    frm_txt = f" (sheet {frm + 1})" if frm is not None else ""
+    p = None
+    if st["status"] == "located" and st["H"] is not None:
+        if by.startswith("adjoining sheet, then"):
+            p = dict(how="neighbour_confirmed", short="from the adjoining sheet, confirmed by its own street names",
+                     text=f"Placed from the adjoining sheet{frm_txt} at the match line, then confirmed by its own street names.")
+        elif by.startswith("adjoining sheet"):
+            p = dict(how="neighbour", low_conf=True, short="from the adjoining sheet only: lower confidence",
+                     text=f"Placed from the adjoining sheet{frm_txt} at the match line. Its own street names were not enough "
+                          "to confirm the position: lower confidence, check it against the map.")
+        else:
+            p = own_placement(result) or dict(how="own", short="from its own street names", text="Placed from its own street names.")
+        if frm is not None and p["how"].startswith("neighbour"):
+            p["from_sheet"] = frm + 1
+        mv = st.get("snapped_to_coords_m")
+        if mv is not None:
+            p["moved_m"] = mv
+            p["short"] += "; moved onto coordinates printed on it"
+            p["text"] += f" Moved {mv:.0f} m along the road onto coordinates printed on it."
+    elif st.get("set_aside"):
+        p = dict(how="set_aside", short="set aside: out of sequence with its neighbours", text=SET_ASIDE)
+    if p is not None and p["how"] not in ("manual", "labels", "set_aside") and getattr(ir, "scale_locked", False) \
+            and ir.scale_hint and title_scale and abs(ir.scale_hint / title_scale - 1) > 0.04:
+        p["set_scale"], p["title_scale"] = int(ir.scale_hint), int(title_scale)
+        p["text"] += f" Set scale 1:{ir.scale_hint} used; the title block says 1:{title_scale}."
+    return p
+
+
+def _load_set_sheet(jid):
+    """One sheet for the set pass: its reading without the page images (memory stays small however long the set),
+    and the result it got on its own. None if it has neither."""
+    d = os.path.join(JOBS, jid)
+    meta = read_json(os.path.join(d, "meta.json"), {})
+    cur = read_json(os.path.join(d, "result.json"))
+    own_p = os.path.join(d, "result_own.json")
+    if cur is None or not os.path.exists(os.path.join(d, "ir.pkl")):
+        return None
+    if not os.path.exists(own_p):                    # keep the sheet's own result: a later set pass starts from it again
+        write_json(own_p, cur)
+    own = read_json(own_p) or cur
+    with open(os.path.join(d, "ir.pkl"), "rb") as f:
+        ir = pickle.load(f)
+    ir.preview = ir.image = ir.image_vec = ir.ocr_map = None
+    own.pop("placement", None)
+    try:
+        n_ml = len(chain.matchlines(ir))             # match lines read on this sheet itself
+    except Exception:
+        n_ml = 0
+    return dict(jid=jid, meta=meta, ir=ir, own=own, cur=cur, title_scale=ir.scale_hint, n_ml=n_ml,
+                own_status=own.get("status"))
+
+
+def process_set(sid):
+    """Run chain.solve_set over the sheets of one file and store what changed. Returns "wait" if sheets are still
+    queued. Sheets fixed by hand are used as they stand and never altered."""
+    rec = read_json(set_path(sid), {})
+    jids = [j for j in rec.get("jobs", []) if os.path.isdir(os.path.join(JOBS, j))]
+    metas = {j: read_json(os.path.join(JOBS, j, "meta.json"), {}) for j in jids}
+    if any(m.get("status") in ("queued", "running") for m in metas.values()):
+        return "wait"
+    R = ensure_store(store_key(rec.get("region", "gb"), rec.get("state")))
+    t0 = time.time()
+    update_set(sid, status="running", started=t0, step="Checking the sheets against each other")
+    for j in jids:
+        update_meta(j, set_busy="Checking this sheet against the rest of the set")
+    log, changed, err, no_ml = [], [], None, False
+    before = after = low = aside = 0
+    try:
+        sheets_ = [s for s in (_load_set_sheet(j) for j in jids) if s is not None]
+        sheets_.sort(key=lambda s: s["ir"].page)
+        before = sum(1 for s in sheets_ if s["own"].get("status") == "located")
+        # Only a set joined by match lines is solved as a set. A design pack of separate plans (an overview and
+        # details at different scales, say) has nothing tying one sheet to the next: its sheets stay as placed.
+        strip = sum(1 for s in sheets_ if s["n_ml"]) >= 2
+        no_ml = not strip
+        runs, run = [], []                           # consecutive pages only: a missing sheet breaks the chain
+        for s in sheets_:
+            if run and s["ir"].page != run[-1]["ir"].page + 1:
+                runs.append(run)
+                run = []
+            run.append(s)
+        if run:
+            runs.append(run)
+        n_rerun = [0]
+        for run in runs:
+            if len(run) < 2 or not strip:
+                for s in run:
+                    s["state"], s["res"] = None, s["own"]
+                continue
+            irs = [s["ir"] for s in run]
+            results = [s["own"] for s in run]
+            hints = {id(s["ir"]): (s["meta"].get("hints") or None) for s in run}
+
+            def rerun(ir):
+                n_rerun[0] += 1
+                update_set(sid, step=f"Sheet {ir.page + 1} tried again with what the set shows ({n_rerun[0]})")
+                return run_sheet(ir, R, hints.get(id(ir)))
+
+            states = chain.solve_set(R, irs, results, rerun, log)
+            for s, st, res in zip(run, states, results):
+                s["state"], s["res"] = st, res
+                st["set_aside"] = st["status"] == "uncertain" and any("Placed away from the sheets" in n for n in res.get("notes", []))
+        update_set(sid, step="Saving the sheets that changed")
+        for s in sheets_:
+            jid, ir, st, res = s["jid"], s["ir"], s["state"], s["res"]
+            d = os.path.join(JOBS, jid)
+            m = read_json(os.path.join(d, "meta.json"), {})
+            if not m or m.get("status") in ("queued", "running") or m.get("user_fixed"):
+                after += m.get("status") == "located"
+                continue                             # being re-run, or fixed by hand: left exactly as it is
+            if st is not None and s["own_status"] == "located" and not s["n_ml"]:
+                st, res = None, read_json(os.path.join(d, "result_own.json")) or s["cur"]
+                res.pop("placement", None)           # no match line on it and placed on its own (a cover or overview
+                #                                      sheet among strip sheets): the set pass does not alter it
+            placed = None
+            if st is not None:
+                placed = set_placement(st, ir, res, s["title_scale"])
+                if st["status"] == "located" and st["H"] is not None and res.get("status") == "located" \
+                        and res.get("H_w_to_world") is not None and not _same_pose(res["H_w_to_world"], st["H"]):
+                    # its own placement, slid onto printed coordinates: move the kit, routes and spans with it
+                    H0 = np.asarray(res["H_w_to_world"], float)
+                    c = np.mean(ir.frame_w, 0) if ir.frame_w is not None else ir.base_pts.mean(0)
+                    shift_result(res, apply(st["H"], [c])[0] - apply(H0, [c])[0])
+                    res["model"] = str(res.get("model") or "fit to roads") + ", moved onto printed coordinates"
+                elif st["status"] == "located" and st["H"] is not None and res.get("status") != "located":
+                    # placed from its neighbour alone: build the kit, routes and spans from that position
+                    res = result_from_pose(R, ir, st["H"], "placed from the adjoining sheet", hints=m.get("hints"),
+                                           cap_band="Low", log=res.get("log"))
+                elif st.get("set_aside"):
+                    demote(res, None)
+                    res["notes"] = [n for n in res.get("notes", []) if "Placed away from the sheets" not in n]
+            if placed is None:
+                placed = own_placement(res)
+            res["input"] = m.get("file")
+            res.setdefault("timings_s", (s["cur"].get("timings_s") or {}))
+            res["notes"] = [n for n in res.get("notes", []) if not n.startswith("Placed from") and n != SET_ASIDE]
+            res["set_log"] = [ln for ln in log if ln.startswith("set scale") or ln.startswith(f"sheet {ir.page + 1}:")]
+            after += res.get("status") == "located"
+            low += bool(placed and placed.get("low_conf"))
+            aside += bool(placed and placed["how"] == "set_aside")
+            cur = s["cur"]
+            if res.get("status") != cur.get("status") or not _same_pose(res.get("H_w_to_world"), cur.get("H_w_to_world")):
+                with open(os.path.join(d, "ir.pkl"), "rb") as f:
+                    ir.preview = pickle.load(f).preview        # one page image at a time, for the overlay
+                finish(jid, ir, res, R, placed=placed)
+                ir.preview = None
+                changed.append(ir.page + 1)
+            else:                                    # same position: keep the stored kit (and any edits), record how it was placed
+                cur["placement"] = placed
+                cur["notes"] = [n for n in cur.get("notes", []) if not n.startswith("Placed from") and n != SET_ASIDE]
+                if placed:
+                    cur["notes"].append(placed["text"])
+                cur["set_log"] = res["set_log"]
+                write_json(os.path.join(d, "result.json"), cur)
+                update_meta(jid, placed=placed)
+    except Exception as ex:
+        traceback.print_exc()
+        err = f"{type(ex).__name__}: {ex}"
+    n = len(jids)
+    note = "No match lines join these sheets, so each one is placed on its own." if no_ml and not err else \
+        (f"Whole-set check: {after} of {n} sheets placed ({before} placed on their own before it)"
+            + (f"; {low} from an adjoining sheet only (lower confidence)" if low else "")
+            + (f"; {aside} set aside as out of sequence" if aside else "") + ".") if not err else \
+        "The whole-set check did not finish; each sheet is shown as placed on its own."
+    for j in jids:
+        if os.path.isdir(os.path.join(JOBS, j)):
+            update_meta(j, set_busy=None, set_note=note)
+    update_set(sid, status="error" if err else "done", error=err, step="done", finished=time.time(), log=log,
+               placed_before=before, placed_after=after, low_confidence=low, set_aside=aside, changed=changed,
+               seconds=round(time.time() - t0, 1), note=note)
+    return "done"
+
+
 def worker():
     while True:
         jid, kind, payload = Q.get()
-        m = read_json(os.path.join(JOBS, jid, "meta.json"), {})
+        is_set = kind == "set"                 # jid is then a set id: the whole-set pass over one uploaded file
+        m = read_json(set_path(jid), {}) if is_set else read_json(os.path.join(JOBS, jid, "meta.json"), {})
+        if is_set and not m:
+            Q.task_done()
+            continue
         key = store_key(m.get("region", "gb"), m.get("state"))
         if ensure_store(key) is None:
             Q.task_done()
             if key in STATE["errors"]:
-                update_meta(jid, status="error", step="error", error="Reference map unavailable: " + STATE["errors"][key])
+                if is_set:
+                    update_set(jid, status="error", error="Reference map unavailable: " + STATE["errors"][key])
+                else:
+                    update_meta(jid, status="error", step="error", error="Reference map unavailable: " + STATE["errors"][key])
             else:                              # that map is still being built: other jobs go first
                 cov = store_cfg(key)["coverage"]
-                if m.get("step") != f"Preparing the {cov} map (one-off, a few minutes)":
+                if not is_set and m.get("step") != f"Preparing the {cov} map (one-off, a few minutes)":
                     update_meta(jid, step=f"Preparing the {cov} map (one-off, a few minutes)")
                 time.sleep(2)
                 Q.put((jid, kind, payload))
             continue
         try:
-            process(jid, kind, payload)
+            if is_set:
+                if process_set(jid) == "wait":         # some of its sheets are still queued: they go first
+                    time.sleep(1)
+                    Q.put((jid, kind, payload))
+            else:
+                process(jid, kind, payload)
+        except Exception:
+            traceback.print_exc()
         finally:
             Q.task_done()
 
@@ -437,11 +695,19 @@ def _startup():
     threading.Thread(target=bootstrap, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
     # re-queue anything interrupted by a restart
-    for jid in os.listdir(JOBS):
+    names = os.listdir(JOBS)
+    for jid in names:
+        if jid.startswith("_"):
+            continue
         m = read_json(os.path.join(JOBS, jid, "meta.json"), {})
         if m.get("status") in ("queued", "running") and m.get("stored"):
             update_meta(jid, status="queued", step="Waiting")
             Q.put((jid, "new", {}))
+    for fn in names:                           # whole-set passes that had not finished
+        if fn.startswith("_set_") and fn.endswith(".json"):
+            rec = read_json(os.path.join(JOBS, fn), {})
+            if rec.get("status") in ("pending", "running") and rec.get("id"):
+                Q.put((rec["id"], "set", {}))
 
 
 # ---------------------------------------------------------------------------
@@ -518,17 +784,30 @@ async def create_jobs(files: list[UploadFile] = File(...), hint: str = Form(""),
         except Exception:
             shutil.rmtree(tmpdir, ignore_errors=True)
             raise HTTPException(400, f"{uf.filename}: could not be read")
+        sid = uuid.uuid4().hex[:12] if len(pages) > 1 else None      # the sheets of one file are checked as a set
+        set_jobs, first_copy = [], None
         for pg in pages:
             jid = str(uuid.uuid4())
             d = os.path.join(JOBS, jid)
             os.makedirs(d)
-            shutil.copy(src, os.path.join(d, "input" + ext))
+            dst = os.path.join(d, "input" + ext)
+            try:                                 # one copy on disk shared by every sheet's job (a 240-page pack would
+                os.link(first_copy, dst) if first_copy else shutil.copy(src, dst)   # otherwise be stored 240 times)
+            except OSError:
+                shutil.copy(src, dst)
+            first_copy = first_copy or dst
             meta = dict(id=jid, file=uf.filename, page=pg, n_pages=len(pages), stored="input" + ext, created=time.time(),
                         status="queued", step="Waiting", hints=hints, batch=batch, region=region,
                         state=state if region == "us" else None)
+            if sid:
+                meta["set"] = sid
+                set_jobs.append(jid)
             write_json(os.path.join(d, "meta.json"), meta)
             Q.put((jid, "new", {}))
             created.append(meta)
+        if sid:
+            new_set(sid, set_jobs, uf.filename, region, state if region == "us" else None)
+            Q.put((sid, "set", {}))              # after its sheets in the queue
         shutil.rmtree(tmpdir, ignore_errors=True)
     return created
 
@@ -608,6 +887,29 @@ async def manual(jid: str, request: Request):
         raise HTTPException(400, "need at least two control points")
     update_meta(jid, status="queued", step="Waiting")
     Q.put((jid, "manual", dict(pairs=pairs)))
+    return dict(ok=True)
+
+
+@app.get("/api/sets/{sid}")
+def get_set(sid: str):
+    rec = read_json(set_path(sid))
+    if not rec:
+        raise HTTPException(404, "no such set")
+    return rec
+
+
+@app.post("/api/sets/{sid}/run")
+def run_set(sid: str):
+    """Run the whole-set pass again (after a sheet was fixed by hand or re-run with a hint)."""
+    rec = read_json(set_path(sid))
+    if not rec:
+        raise HTTPException(404, "no such set")
+    if rec.get("status") not in ("pending", "running"):
+        update_set(sid, status="pending", error=None)
+        for jid in rec.get("jobs", []):
+            if os.path.isdir(os.path.join(JOBS, jid)):
+                update_meta(jid, set_busy="Waiting for the whole-set check")
+        Q.put((sid, "set", {}))
     return dict(ok=True)
 
 

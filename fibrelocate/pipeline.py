@@ -129,6 +129,70 @@ def assemble(ir, geo, result):
     return result
 
 
+def result_from_pose(R, ir, H, model, notes=None, hints=None, cap_band=None, log=None):
+    """A full result (kit, routes, spans, confidence) for a sheet whose pose came from outside its own locate
+    step: placed from the adjoining sheet, or moved onto coordinates printed on it. The fit to the roads and the
+    street-name check are measured for the pose as given; nothing is refitted.
+    cap_band: 'Low' caps every item's confidence band (a sheet with no street names of its own to confirm it)."""
+    H = np.asarray(H, float)
+    best = dict(inl=0.0, med=99.0, d=np.full(len(ir.base_pts), np.inf))
+    if len(ir.base_pts) >= 50:
+        bounds = locate.frame_bounds(H, ir.frame_w, ir.base_pts)
+        X = apply(H, ir.base_pts)
+        for mode in ("casing", "centre"):
+            Q = locate.reference_points(R, bounds, mode)
+            if len(Q) < 50:
+                continue
+            d, _ = cKDTree(Q).query(X, distance_upper_bound=6.0)
+            fin = np.isfinite(d)
+            inl = float((d < 3.0).mean())
+            if inl > best["inl"]:
+                best = dict(inl=inl, med=float(np.median(d[fin])) if fin.any() else 99.0, d=d)
+    obs = locate.street_observations(R, ir.map_texts)
+    lc = locate.label_consistency(R, obs, H) if obs else 0.0
+    geo = dict(status="located", H=H, model=model, inlier_frac=best["inl"], median_resid=best["med"], resid=best["d"],
+               labels_agreeing=int(round(lc * len(obs))), labels_matched=len(obs), label_consistency=lc)
+    result = dict(reader=ir.kind, page=ir.page, n_pages=ir.n_pages, notes=list(notes if notes is not None else ir.notes),
+                  hints=list(hints or []), drawing_type="map-based", **region_info(R))
+    assemble(ir, geo, result)
+    if cap_band:
+        order = ["High", "Medium", "Low"]
+        for e in result["elements"]:
+            if e["band"] in order and order.index(e["band"]) < order.index(cap_band):
+                e["band"] = cap_band
+                e["confidence"] = min(e["confidence"], 0.29 if cap_band == "Low" else 0.54)
+    result["log"] = list(log or [])
+    result["legend_learned"] = [dict(label=e.label, kind=e.kind, type=e.type, dashed=e.dashed) for e in ir.legend]
+    return result
+
+
+def shift_result(result, v):
+    """Move a located result bodily by v = (dx, dy) in the reference grid: kit, routes, spans and the transforms.
+    Used when a sheet is slid along its road onto coordinates printed on it; the fit figures stay as measured."""
+    dx, dy = float(v[0]), float(v[1])
+    for e in result.get("elements", []):
+        e["x"], e["y"] = e["x"] + dx, e["y"] + dy
+    for key in ("routes", "spans"):
+        for r in result.get(key) or []:
+            r["coords"] = (np.asarray(r["coords"], float) + [dx, dy]).round(2).tolist()
+    T = np.array([[1, 0, dx], [0, 1, dy], [0, 0, 1.0]])
+    for key in ("H_w_to_world", "H_dcs_to_world"):
+        if result.get(key) is not None:
+            H = T @ np.asarray(result[key], float)
+            result[key] = (H / H[2, 2]).tolist()
+    return result
+
+
+def demote(result, note):
+    """Mark a result as not trusted (set aside by the whole-set check): status and every item become unverified."""
+    result["status"] = "uncertain"
+    for e in result.get("elements", []):
+        e["band"], e["confidence"] = "Unverified", min(e.get("confidence", 0.05), 0.05)
+    if note and note not in result.setdefault("notes", []):
+        result["notes"].append(note)
+    return result
+
+
 def region_info(R):
     """What a result needs to know about its reference map to be exported correctly."""
     p = R.prof
@@ -273,6 +337,8 @@ def to_geojson(result):
                               properties=dict(type=r["type"], fid=len(feats))))
     return dict(type="FeatureCollection", features=feats,
                 properties=dict(source=result.get("input"), page=result.get("page"), status=result["status"],
+                                placement=(result.get("placement") or {}).get("text"),
+                                placement_low_confidence=bool((result.get("placement") or {}).get("low_conf")),
                                 region=result.get("region", "gb"), crs=crs, export_crs=xcrs,
                                 export_units=result.get("export_units", "m"), export_name=result.get("export_name"),
                                 coord_cols=cols, attribution="Reference map: " + result.get(

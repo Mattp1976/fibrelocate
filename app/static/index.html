@@ -53,6 +53,11 @@ section.detail{border-right:0;border-left:1px solid var(--rule)}
 .job .f{font-weight:600;overflow-wrap:anywhere}
 .job .s{font-size:13px;color:var(--muted)}
 .pill{display:inline-block;font-size:12px;font-weight:600;padding:1px 7px;border-radius:10px;border:1px solid currentColor;white-space:nowrap}
+.pill.lowc{color:var(--warn);border-style:dashed}
+.job .how{font-size:13px;color:var(--muted);margin-top:2px}
+.job .how.low{color:var(--warn);font-weight:600}
+.howbox{margin:10px 0 0;padding:8px 10px;border-radius:6px;background:var(--field);font-size:14px}
+.howbox.low{background:#fff7ed;border:1px dashed #b45309}
 .pill.located{color:var(--ok)}.pill.uncertain{color:var(--warn)}.pill.failed,.pill.error{color:var(--bad)}.pill.queued,.pill.running{color:var(--muted)}
 .stage{position:relative;display:flex;flex-direction:column;min-height:0}
 .tabs{display:flex;gap:6px;padding:8px 10px;background:var(--bg);border-bottom:1px solid var(--rule);flex-wrap:wrap;align-items:center}
@@ -240,13 +245,23 @@ async function loadJobs(){
  $('jobs').innerHTML=jobs.length?jobs.map(m=>{
   const st=m.status==='running'||m.status==='queued'?'<span class="spin"></span>'+esc(m.step||m.status):(m.near?'near '+esc(m.near.name):'');
   const pg=(m.n_pages>1?' · sheet '+(m.page+1)+' of '+m.n_pages:'')+(m.state&&US()?' · '+esc(m.state):'');
-  return '<div class="job'+(m.id===sel?' on':'')+'" data-id="'+m.id+'" tabindex="0"><div class="f">'+esc(m.file)+pg+'</div><div class="s"><span class="pill '+esc(m.status)+'">'+esc(label(m.status))+'</span> '+st+(m.n_elements!=null&&m.status!=='running'?' · '+m.n_elements+' items':'')+(m.edited?' · edited':'')+'</div></div>'}).join(''):'<div class="pad note">No '+(US()?'US':'UK')+' drawings yet. Upload a PDF, scan or DXF.</div>';
+  return '<div class="job'+(m.id===sel?' on':'')+'" data-id="'+m.id+'" tabindex="0"><div class="f">'+esc(m.file)+pg+'</div><div class="s">'+pill(m)+' '+st+(m.n_elements!=null&&m.status!=='running'?' · '+m.n_elements+' items':'')+(m.edited?' · edited':'')+'</div>'+
+   (done(m)&&m.placed?'<div class="how'+(m.placed.low_conf?' low':'')+'">'+esc(howLine(m.placed))+'</div>':'')+
+   (done(m)&&m.set_busy?'<div class="how"><span class="spin"></span>'+esc(m.set_busy)+'</div>':'')+'</div>'}).join(''):'<div class="pad note">No '+(US()?'US':'UK')+' drawings yet. Upload a PDF, scan or DXF.</div>';
  $('empty').hidden=!!jobs.length;$('views').hidden=!jobs.length;
- const busy=allJobs.some(m=>m.status==='queued'||m.status==='running');
- if(sel){const m=jobs.find(x=>x.id===sel);if(m&&cur&&m.finished&&cur.meta.finished!==m.finished&&m.status!=='running'&&m.status!=='queued')select(sel,true);else if(m&&(m.status==='running'||m.status==='queued'))renderPending(m)}
+ const busy=allJobs.some(m=>m.status==='queued'||m.status==='running'||m.set_busy);
+ if(sel){const m=jobs.find(x=>x.id===sel);
+  // the whole-set check can change a finished sheet (new position, or only how it is described): show it
+  const setChanged=m&&cur&&done(m)&&!manual&&(JSON.stringify(m.placed||null)!==JSON.stringify(cur.meta.placed||null)||(m.set_note||'')!==(cur.meta.set_note||'')||(m.set_busy||'')!==(cur.meta.set_busy||''));
+  if(m&&cur&&done(m)&&(m.finished&&cur.meta.finished!==m.finished||setChanged))select(sel,true);else if(m&&(m.status==='running'||m.status==='queued'))renderPending(m)}
  if(busy)setTimeout(loadJobs,1800);
 }
 const label=s=>({located:'Located',uncertain:'Uncertain',failed:'Not located',error:'Error',queued:'Queued',running:'Working'})[s]||s;
+const done=m=>m.status!=='running'&&m.status!=='queued';
+// a sheet placed only from its neighbour is shown differently from one its own street names confirm
+const lowc=m=>m.status==='located'&&m.placed&&m.placed.low_conf;
+const pill=m=>'<span class="pill '+(lowc(m)?'lowc':esc(m.status))+'">'+esc(lowc(m)?'Located · lower confidence':label(m.status))+'</span>';
+const howLine=p=>p.how==='set_aside'?'Set aside: out of sequence with its neighbours':'Placed '+p.short;
 $('jobs').addEventListener('click',e=>{const d=e.target.closest('.job');if(d)select(d.dataset.id)});
 $('jobs').addEventListener('keydown',e=>{if(e.key==='Enter'){const d=e.target.closest('.job');if(d)select(d.dataset.id)}});
 async function select(id,keepView){
@@ -256,7 +271,8 @@ async function select(id,keepView){
  cur=await (await fetch('/api/jobs/'+id)).json();
  const m=cur.meta;
  if(m.status==='queued'||m.status==='running'){renderPending(m);setTimeout(loadJobs,1500);return}
- drawMap(!keepView);drawSheet();renderDetail();banner('');
+ drawMap(!keepView);drawSheet();renderDetail();
+ banner(lowc(m)?'Lower confidence: this sheet was placed from the adjoining sheet only. Its own street names were not enough to confirm the position. Check it against the map before relying on it.':'','warn');
 }
 function renderPending(m){
  $('detail').innerHTML='<div class="pad"><h2>'+esc(m.file)+'</h2><p><span class="spin"></span>'+esc(m.step||'Waiting')+'</p><p class="note">Typical time: under a minute per sheet.</p></div>';
@@ -371,9 +387,12 @@ function renderDetail(){
  const bands={};for(const f of els)bands[f.properties.band]=(bands[f.properties.band]||0)+1;
  const tot=els.length||1;
  const st=m.status;
- let head='<div class="pad"><h2 style="overflow-wrap:anywhere">'+esc(m.file)+(m.n_pages>1?' · sheet '+(m.page+1):'')+'</h2><span class="pill '+esc(st)+'">'+esc(label(st))+'</span>'+(m.near?' <span class="note">near '+esc(m.near.name)+'</span>':'')+
+ let head='<div class="pad"><h2 style="overflow-wrap:anywhere">'+esc(m.file)+(m.n_pages>1?' · sheet '+(m.page+1):'')+'</h2>'+pill(m)+(m.near?' <span class="note">near '+esc(m.near.name)+'</span>':'')+
+ (m.placed?'<div class="howbox'+(m.placed.low_conf?' low':'')+'"><b>'+(m.placed.how==='set_aside'?'Set aside':(m.placed.low_conf?'How it was placed (lower confidence)':'How it was placed'))+'</b><br>'+esc(m.placed.text)+(m.placed.how==='set_aside'?' Add a hint or fix it by hand.':'')+'</div>':'')+
+ (m.set_busy?'<p class="note"><span class="spin"></span>'+esc(m.set_busy)+'. Its position may still change.</p>':'')+
+ (m.set_note&&!m.set_busy?'<p class="note">'+esc(m.set_note)+' <button class="btn sm" id="setagain" type="button" title="Use this after fixing a sheet by hand or re-running one: the other sheets are placed again from it">Check the set again</button></p>':'')+
  (st==='failed'?'<p class="note">'+esc(r.reason||m.reason||'Could not find a consistent position.')+' Add a town or '+(US()?'ZIP code':'postcode')+' below, or fix it by hand.</p>':'')+
- (st==='uncertain'?'<p class="note">The best pose failed the self-check (street labels don\'t sit on their streets). Treat positions as unverified: add a hint or fix by hand.</p>':'')+
+ (st==='uncertain'&&!(m.placed&&m.placed.how==='set_aside')?'<p class="note">The best pose failed the self-check (street labels don\'t sit on their streets). Treat positions as unverified: add a hint or fix by hand.</p>':'')+
  (r.state_hint&&r.state_hint!==m.state?'<p class="note"><b>'+esc((((REG.us||{}).states||[]).find(x=>x.code===r.state_hint)||{}).name||r.state_hint)+'?</b> The title block points there. <button class="btn sm" id="restate" type="button">Re-run in '+esc(r.state_hint)+'</button></p>':'')+
  (st==='error'?'<p class="note">'+esc(m.error)+'</p>':'');
  const kv=[];
@@ -396,7 +415,7 @@ function renderDetail(){
  (m.overlay?'<button class="btn sm" data-x="image" type="button" style="grid-column:1/-1">Georeferenced drawing (PNG + world file)</button>':'')+'</div><p class="note" style="margin:8px 0 0">Coordinates in WGS84 and '+esc(r.export_name||'British National Grid')+'; includes your edits. Deleted items are left out.</p></div>';
  const info='<div class="blk">'+(r.legend_learned&&r.legend_learned.length?'<div class="note">Legend learned from the sheet: '+r.legend_learned.map(e=>esc(e.label)).join('; ')+'</div>':'')+
  ((r.notes||[]).length?'<div class="note" style="margin-top:6px">'+(r.notes||[]).map(esc).join(' ')+'</div>':'')+
- '<details style="margin-top:8px"><summary>Processing log</summary><pre class="log">'+esc((r.log||[]).join('\n'))+'</pre></details>'+
+ '<details style="margin-top:8px"><summary>Processing log</summary><pre class="log">'+esc((r.set_log&&r.set_log.length?['Whole-set check:'].concat(r.set_log,['','This sheet on its own:']):[]).concat(r.log||[]).join('\n'))+'</pre></details>'+
  '<div class="row" style="margin-top:10px"><button class="btn sm" id="del" type="button">Remove drawing</button></div></div>';
  $('detail').innerHTML=head+(els.length||st==='located'||st==='uncertain'?kit+qty:'')+fix+(cur.features&&cur.features.features.length?exp:'')+info;
  renderKit();renderQty();
@@ -405,6 +424,7 @@ function renderDetail(){
  const va=$('verall');if(va)va.onclick=()=>{for(const f of features())if(f.properties.band==='High')f.properties.verified=true;touch();refresh()};
  $('rerun').onclick=async()=>{await fetch('/api/jobs/'+m.id+'/rerun',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hint:$('rhint').value})});await loadJobs();select(m.id)};
  const mb=$('manual');if(mb)mb.onclick=startManual;
+ const sa=$('setagain');if(sa)sa.onclick=async()=>{sa.disabled=true;await fetch('/api/sets/'+m.set+'/run',{method:'POST'});await loadJobs();select(m.id,true)};
  const rs=$('restate');if(rs)rs.onclick=async()=>{await fetch('/api/jobs/'+m.id+'/rerun',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hint:$('rhint').value,state:r.state_hint})});await loadJobs();select(m.id)};
  for(const b of document.querySelectorAll('[data-x]'))b.onclick=async()=>{if(dirty)await save();window.location.href='/api/jobs/'+m.id+'/export/'+b.dataset.x};
  $('del').onclick=async()=>{if(!window.confirm||true){await fetch('/api/jobs/'+m.id,{method:'DELETE'});sel=null;cur=null;$('detail').innerHTML='<div class="pad note">Removed.</div>';kitLayer.clearLayers();routeLayer.clearLayers();if(overlay){map.removeLayer(overlay);overlay=null}loadJobs()}};
