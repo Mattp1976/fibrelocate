@@ -67,6 +67,8 @@ class LegendEntry:
     dashed: bool = False
     chromatic: bool = True
     gap_px: float = 0.0
+    width_px: float = 0.0          # stroke thickness of a line sample
+    status: str = ""               # "new" | "existing" | "" from the legend wording
 
 
 def white_balance(img):
@@ -201,11 +203,18 @@ def _legend_entry(img_wb, t, u0, u1, px_mm, mask=None, label=None, sheet=False, 
                     cur = 0
             gap_px = float(max(runs)) if runs else 0.0
     text = (label if label is not None else t.text).strip()
+    width_px = 0.0
+    if kind == "line":
+        colsum = ink.sum(0)
+        width_px = float(np.median(colsum[colsum > 0])) if (colsum > 0).any() else 0.0
+    up = text.upper()
+    status = "existing" if re.search(r"\b(EXISTING|EXIST|EX)\b", up) and not re.search(r"\b(NEW|PROPOSED)\b", up) else \
+        ("new" if re.search(r"\b(NEW|PROPOSED|PROP)\b", up) else "")
     if sheet:
-        return LegendEntry(label=text, kind=kind, type=classify_label(re.sub(r"\([^)]*\)", " ", text), kind),
+        return LegendEntry(width_px=width_px, status=status, label=text, kind=kind, type=classify_label(re.sub(r"\([^)]*\)", " ", text), kind),
                            colour=colour.astype(np.float32), crop=crop, dashed=dashed, chromatic=chromatic,
                            gap_px=gap_px if kind == "line" else 0.0)
-    return LegendEntry(label=text, kind=kind, type=classify_label(text, kind), colour=colour.astype(np.float32),
+    return LegendEntry(width_px=width_px, status=status, label=text, kind=kind, type=classify_label(text, kind), colour=colour.astype(np.float32),
                        crop=crop, dashed=dashed, chromatic=chromatic, gap_px=gap_px if kind == "line" else 0.0)
 
 
@@ -416,8 +425,9 @@ def match_tiled(img32, tr32, tiles):
     return res
 
 
-def detect_symbols(img_wb, frame_mask, entries, px_mm, gray_mode=False, thr=None):
+def detect_symbols(img_wb, frame_mask, entries, px_mm, gray_mode=False, thr=None, strict=False):
     lab = _lab(img_wb)
+    chroma_img = np.hypot(lab[:, :, 1] - 128, lab[:, :, 2] - 128) > 20
     gray = cv2.cvtColor(img_wb, cv2.COLOR_RGB2GRAY).astype(np.float32)
     ys, xs = np.nonzero(frame_mask)
     if len(xs) == 0:
@@ -442,7 +452,7 @@ def detect_symbols(img_wb, frame_mask, entries, px_mm, gray_mode=False, thr=None
         else:
             img_f = 255.0 - gray[y0:y1, x0:x1]
             t = 255.0 - cv2.cvtColor(e.crop, cv2.COLOR_RGB2GRAY).astype(np.float32)
-            tau = thr or 0.62
+            tau = thr or (0.8 if strict else 0.62)   # plain black outlines on a busy plan: only near-exact matches
         if t.max() <= 0 or min(t.shape) < 4:
             continue
         per = _symmetry_period(t / max(t.max(), 1e-6))
@@ -465,8 +475,13 @@ def detect_symbols(img_wb, frame_mask, entries, px_mm, gray_mode=False, thr=None
                     cv_ = y0 + py + tr.shape[0] / 2.0
                     if frame_mask[int(cv_), int(cu)] == 0:
                         continue
+                    if strict and not use_colour:      # a black symbol does not sit on coloured ink (trees, hatching)
+                        hh, ww = tr.shape[0] // 2, tr.shape[1] // 2
+                        if chroma_img[max(int(cv_) - hh, 0):int(cv_) + hh + 1, max(int(cu) - ww, 0):int(cu) + ww + 1].mean() > 0.08:
+                            continue
                     dets.append(dict(type=e.type, u=float(cu), v=float(cv_), score=float(res[py, px]),
-                                     angle=float(a), size=float(max(tr.shape)), entry=ei))
+                                     angle=float(a), size=float(max(tr.shape)), entry=ei, status=e.status,
+                                     legend_label=e.label))
     # non-maximum suppression across all entries
     dets.sort(key=lambda d: -d["score"])
     keep = []
@@ -554,6 +569,12 @@ def extract_routes(img_wb, frame_mask, entries, symbols, px_mm, gray_mode=False)
         # other point symbols of this colour must not become route; keep symbol interiors out
         for d in symbols:
             cv2.circle(raw, (int(d["u"]), int(d["v"])), int(d["size"] * 0.62), 0, -1)
+        # a thick cable line in the legend: thin strokes of the same colour (other utilities, table rulings,
+        # lettering, tree outlines) are not it
+        ws = [x.width_px for x in same if x.width_px > 0]
+        if ws and min(ws) >= 5:
+            ko = max(3, int(round(0.6 * min(ws))))
+            raw = cv2.morphologyEx(raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ko, ko)))
         gap = max([x.gap_px for x in same] + [0.0])
         k = max(3, int(round(max(1.8 * px_mm, 1.35 * gap + 2))))
         closed = cv2.morphologyEx(raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))

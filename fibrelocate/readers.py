@@ -588,7 +588,7 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
         ext = legend_fallback()
         if ext:
             legend, from_set = ext, True
-    symbols = vision.detect_symbols(img_wb, fmask, legend, px_mm, gray_mode=gray_mode)
+    symbols = vision.detect_symbols(img_wb, fmask, legend, px_mm, gray_mode=gray_mode, strict=from_set)
     if from_set and have_text_layer:
         # symbols learned from a legend sheet are small outlines: a hit inside a piece of text is a letter (O, 0, D)
         def in_text(d):
@@ -613,7 +613,8 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
             pts = np.vstack([px[i] + np.linspace(0, 1, k + 1)[:, None] * seg[i] for i, k in enumerate(n)]) if len(seg) else px
             u = np.clip(pts[:, 0].astype(int), 0, tm.shape[1] - 1)
             v = np.clip(pts[:, 1].astype(int), 0, tm.shape[0] - 1)
-            if tm[v, u].mean() < 0.3:
+            length = float(np.hypot(seg[:, 0], seg[:, 1]).sum()) if len(seg) else 0.0
+            if tm[v, u].mean() < 0.3 and length >= 10 * px_mm:      # and not a stray dab of the cable's colour
                 kept.append(r)
         routes = kept
     route_texts = []
@@ -644,7 +645,8 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
         return np.c_[np.asarray(u, float), -np.asarray(v, float)]
     for t in map_texts + panel_texts:
         t.cy_img = t.cy
-    syms = [dict(type=d["type"], x=d["u"], y=-d["v"], score=d["score"], size=d["size"]) for d in symbols]
+    syms = [dict(type=d["type"], x=d["u"], y=-d["v"], score=d["score"], size=d["size"], status=d.get("status", ""),
+                 legend_label=d.get("legend_label", "")) for d in symbols]
     rts = [dict(type=r["type"], coords=toW(r["pix"][:, 0], r["pix"][:, 1])) for r in routes]
     base_w = toW(base[:, 0], base[:, 1]) if len(base) else np.zeros((0, 2))
     frame_w = toW(frame[:, 0], frame[:, 1]) if frame is not None else None

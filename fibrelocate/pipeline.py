@@ -61,6 +61,10 @@ def assemble(ir, geo, result):
     for s, xw, (c, band, med) in zip(ir.symbols, Xw, conf):
         elems.append(dict(type=s["type"], id=s.get("id"), x=float(xw[0]), y=float(xw[1]), confidence=c, band=band,
                           local_residual_m=med, detection_score=round(float(s["score"]), 3)))
+        if s.get("status"):
+            elems[-1]["status"] = s["status"]             # new / existing, from the legend wording
+        if s.get("legend_label"):
+            elems[-1]["legend_label"] = s["legend_label"]
     if geo["status"] != "located":
         for e in elems:                       # pose failed its self-check: never present as reliable
             e["band"], e["confidence"] = "Unverified", min(e["confidence"], 0.05)

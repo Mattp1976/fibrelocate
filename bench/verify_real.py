@@ -63,7 +63,7 @@ def main():
         for sy in ir.symbols:
             u, v = apply(Ai, [[sy["x"], sy["y"]]])[0]
             cv2.circle(img, (int(u), int(v)), 14, (255, 0, 255), 2)
-            cv2.putText(img, sy["type"], (int(u) + 14, int(v) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 255), 2)
+            cv2.putText(img, sy["type"] + (" (ex)" if sy.get("status") == "existing" else ""), (int(u) + 14, int(v) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 255), 2)
         c = apply(H, [[w / 2, h / 2]])[0]
         lon, lat = R.to_wgs84.transform(c[0], c[1])
         row.update(lat=round(lat, 5), lon=round(lon, 5))
