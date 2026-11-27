@@ -58,6 +58,7 @@ class SheetIR:
     notes: list = field(default_factory=list)
     timings: dict = field(default_factory=dict)
     image: np.ndarray | None = None
+    image_vec: np.ndarray | None = None              # render without embedded pictures (when the sheet has a photo)
     ocr_map: object = None                           # callable: read the map's drawn lettering by OCR (PDFs)
     non_plan: str = ""                               # the sheet's own title, when it says notes / details / legend
     callouts: list = field(default_factory=list)     # handhole callout tables: dict(bbox px, fields)
@@ -716,6 +717,7 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
     except Exception:
         ir.callouts = []
     ir.px_mm = px_mm
+    ir.image_vec = img if img_vec is not None else None      # the sheet without its aerial photo
     if img_vec is not None:
         ir.notes.append("Aerial photo backdrop ignored when reading the linework.")
     if gray_mode:
