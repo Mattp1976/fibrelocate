@@ -30,6 +30,8 @@ header h1{font-size:22px;margin:0;font-weight:700;letter-spacing:-.01em}
 .regbtn+.regbtn{border-left:1px solid #4b5157}
 .regbtn[aria-pressed=true]{background:var(--acc);color:#fff}
 .regbtn:focus-visible{outline:3px solid #f59e0b;outline-offset:-3px}
+.so{color:#c9cdd2;font-size:14px;text-decoration:underline;text-underline-offset:3px}
+.so:hover{color:#fff}
 .health b{color:#fff;font-weight:600}
 .grow{flex:1}
 .upl{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -120,6 +122,7 @@ pre.log{white-space:pre-wrap;font-size:12px;background:var(--field);padding:8px;
 <input type="file" id="file" multiple accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff,.dxf" hidden>
 <button class="btn pri" id="upbtn" type="button">Upload drawings</button>
 </div>
+<a class="so" id="signout" href="/logout" hidden>Sign out</a>
 </header>
 <main>
 <aside class="list" id="listpane">
@@ -170,6 +173,7 @@ let healthT=null;
 async function health(){
  clearTimeout(healthT);
  try{const h=await (await fetch('/api/health')).json();const r=(h.regions||{})[region]||{};const g=REG[region]||{};
+  $('signout').hidden=!h.password;
   if(r.ready){$('health').innerHTML='<b>Ready</b> · '+esc(g.coverage||'')+' map: '+r.reference.streets.toLocaleString()+' streets, '+r.reference.postcodes.toLocaleString()+' '+(US()?'ZIP codes':'postcodes')+(h.queued?' · '+h.queued+' queued':'');$('upbtn').disabled=false}
   else if(r.error){$('health').innerHTML='<b>Map unavailable:</b> '+esc(r.error);$('upbtn').disabled=true}
   else{$('health').innerHTML='<span class="spin"></span><b>Preparing the '+esc(g.coverage||'')+' map</b> (one-off): '+esc((h.boot.slice(-1)[0]||'').slice(9));$('upbtn').disabled=true;healthT=setTimeout(health,4000)}
@@ -212,7 +216,8 @@ async function upload(files){
 }
 // ---------- jobs ----------
 async function loadJobs(){
- allJobs=await (await fetch('/api/jobs')).json();
+ const resp=await fetch('/api/jobs');if(resp.status===401){location.href='/login';return}
+ allJobs=await resp.json();
  jobs=allJobs.filter(m=>(m.region||'gb')===region);
  $('jobs').innerHTML=jobs.length?jobs.map(m=>{
   const st=m.status==='running'||m.status==='queued'?'<span class="spin"></span>'+esc(m.step||m.status):(m.near?'near '+esc(m.near.name):'');

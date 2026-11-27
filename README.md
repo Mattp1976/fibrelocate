@@ -52,7 +52,7 @@ Progress shows in the header.
 | Variable | Default | Purpose |
 |---|---|---|
 | `FL_DATA` | `./data` (`/data` in Docker) | Reference store and jobs. Use a persistent volume when hosted. |
-| `APP_PASSWORD` | unset | If set, the whole app asks for this password (HTTP basic auth, any username). Network records are sensitive infrastructure data, so a hosted instance (on Railway, or with `FL_REQUIRE_PASSWORD=1`) stays locked until this is set. Only the health check answers. |
+| `APP_PASSWORD` | unset | If set, the app opens on a sign-in page asking for this password. A signed session cookie then keeps the user in for 30 days; changing the password signs everyone out. Scripts can send HTTP basic auth with any username. Network records are sensitive infrastructure data, so a hosted instance (on Railway, or with `FL_REQUIRE_PASSWORD=1`) stays locked until this is set. Until then only the health check answers. |
 | `FL_ALLOW_OPEN` | unset | Set to `1` to run a hosted instance with no password. Not recommended. |
 | `MAX_UPLOAD_MB` | 80 | Per-file upload limit |
 | `PORT` | 8000 | Port (Docker / Railway) |

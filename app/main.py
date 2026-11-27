@@ -2,8 +2,9 @@
 
 Run locally:   uvicorn app.main:app --port 8000        (FL_DATA defaults to ./data)
 Environment:   FL_DATA        data directory (reference store, jobs); on a host, a persistent volume
-               APP_PASSWORD   if set, the whole app asks for this password (HTTP basic auth, any username).
-                              On a host (Railway, or FL_REQUIRE_PASSWORD=1) the app stays locked until it is set.
+               APP_PASSWORD   if set, the app shows a sign-in page (session cookie, 30 days); scripts may
+                              send HTTP basic auth with any username. On a host (Railway, or
+                              FL_REQUIRE_PASSWORD=1) the app stays locked until it is set.
                MAX_UPLOAD_MB  per-file upload limit (default 80)
 Regions: "gb" (Great Britain, OS open data) and "us" (New Jersey, Census TIGER/Line). On first start
 each missing reference store is downloaded and built (UK about 10 minutes, New Jersey about 1 minute).
@@ -78,26 +79,120 @@ LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
-# auth (optional)
+# auth (optional): a sign-in page that sets a signed session cookie. Scripts can still
+# send HTTP basic auth (any username). No browser pop-up: some phone browsers and in-app
+# web views never show one, they just print "Password required".
 # ---------------------------------------------------------------------------
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
+from urllib.parse import quote, unquote  # noqa: E402
+
+SESSION_COOKIE = "fl_session"
+SESSION_DAYS = 30
+OPEN_PATHS = ("/api/health", "/login", "/logout", "/favicon.ico")
+
+
+def _session_key():
+    # derived from the password, so changing APP_PASSWORD signs everyone out
+    return hashlib.sha256(("fibrelocate-session:" + (PASSWORD or "")).encode()).digest()
+
+
+def _make_session():
+    exp = str(int(time.time()) + SESSION_DAYS * 86400)
+    sig = hmac.new(_session_key(), exp.encode(), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def _session_ok(tok):
+    try:
+        exp, sig = (tok or "").split(".", 1)
+        good = hmac.new(_session_key(), exp.encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, good) and int(exp) > time.time()
+    except Exception:
+        return False
+
+
+def _basic_ok(request):
+    h = request.headers.get("authorization", "")
+    if not h.lower().startswith("basic "):
+        return False
+    try:
+        _, pw = base64.b64decode(h[6:]).decode().split(":", 1)
+        return secrets.compare_digest(pw, PASSWORD)
+    except Exception:
+        return False
+
+
+def _safe_next(n):
+    n = unquote(n or "/")
+    return n if n.startswith("/") and not n.startswith("//") and "\\" not in n else "/"
+
+
+def _login_page(msg="", nxt="/", status=200):
+    html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · FibreLocate</title>
+<style>
+:root{{--ink:#14161a;--acc:#d9481f;--field:#f3f1ec;--rule:#dcdad3;--muted:#5a6067}}
+*{{box-sizing:border-box}}html,body{{height:100%;margin:0}}
+body{{background:var(--field);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column}}
+header{{background:var(--ink);color:#fff;padding:14px 18px;font:700 22px/1.2 system-ui,sans-serif;letter-spacing:-.01em}}
+main{{flex:1;display:flex;align-items:flex-start;justify-content:center;padding:48px 18px}}
+form{{background:#fff;border:1px solid var(--rule);border-radius:10px;padding:24px;width:100%;max-width:380px}}
+h1{{font-size:22px;margin:0 0 6px}}p{{margin:0 0 16px;color:var(--muted);font-size:15px}}
+label{{display:block;font-weight:600;font-size:14px;margin-bottom:6px}}
+input{{width:100%;height:48px;border:1px solid #b9b6ad;border-radius:7px;padding:0 12px;font-size:17px}}
+input:focus-visible,button:focus-visible{{outline:3px solid #f59e0b;outline-offset:2px}}
+button{{margin-top:14px;width:100%;height:48px;border:0;border-radius:7px;background:var(--acc);color:#fff;font-weight:700;font-size:17px;cursor:pointer}}
+.err{{color:#b42318;font-weight:600;margin:12px 0 0}}
+</style></head><body><header>FibreLocate</header><main>
+<form method="post" action="/login"><h1>Sign in</h1><p>Enter the password you were given.</p>
+<input type="hidden" name="next" value="{quote(nxt)}">
+<label for="pw">Password</label><input id="pw" name="password" type="password" autocomplete="current-password" autofocus required>
+<button type="submit">Sign in</button>{'<p class="err" role="alert">' + msg + '</p>' if msg else ''}
+</form></main></body></html>"""
+    return HTMLResponse(html, status_code=status, headers={"Cache-Control": "no-store"})
+
+
 @app.middleware("http")
-async def basic_auth(request: Request, call_next):
-    if LOCKED and request.url.path != "/api/health":
+async def auth(request: Request, call_next):
+    path = request.url.path
+    if LOCKED and path != "/api/health":
         return Response("FibreLocate is locked. Set the APP_PASSWORD variable on the host; "
                         "the app restarts and then asks for that password.\n",
                         status_code=503, media_type="text/plain")
-    if PASSWORD and request.url.path not in ("/api/health",):
-        h = request.headers.get("authorization", "")
-        ok = False
-        if h.lower().startswith("basic "):
-            try:
-                _, pw = base64.b64decode(h[6:]).decode().split(":", 1)
-                ok = secrets.compare_digest(pw, PASSWORD)
-            except Exception:
-                ok = False
-        if not ok:
-            return Response("Password required", status_code=401, headers={"WWW-Authenticate": 'Basic realm="FibreLocate"'})
+    if PASSWORD and path not in OPEN_PATHS:
+        if not (_session_ok(request.cookies.get(SESSION_COOKIE)) or _basic_ok(request)):
+            if request.method == "GET" and not path.startswith("/api/"):
+                nxt = path + (("?" + request.url.query) if request.url.query else "")
+                return Response(status_code=303, headers={"Location": "/login?next=" + quote(nxt, safe="")})
+            return JSONResponse({"detail": "Sign in first"}, status_code=401)
     return await call_next(request)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_form(next: str = "/"):
+    if not PASSWORD:
+        return Response(status_code=303, headers={"Location": "/"})
+    return _login_page(nxt=_safe_next(next))
+
+
+@app.post("/login")
+def login(request: Request, password: str = Form(""), next: str = Form("/")):
+    if PASSWORD and secrets.compare_digest(password.strip(), PASSWORD):
+        r = Response(status_code=303, headers={"Location": _safe_next(next)})
+        secure = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
+        r.set_cookie(SESSION_COOKIE, _make_session(), max_age=SESSION_DAYS * 86400, httponly=True, secure=secure,
+                     samesite="lax", path="/")
+        return r
+    time.sleep(0.6)                               # slows password guessing
+    return _login_page("That password didn't match. Try again.", _safe_next(next), status=401)
+
+
+@app.get("/logout")
+def logout():
+    r = Response(status_code=303, headers={"Location": "/login"})
+    r.delete_cookie(SESSION_COOKIE, path="/")
+    return r
 
 
 # ---------------------------------------------------------------------------
