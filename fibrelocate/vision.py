@@ -19,17 +19,24 @@ from skimage.morphology import skeletonize
 # ---------------------------------------------------------------------------
 LEXICON = {
     "CAB": ["cabinet", "street cabinet", "cab", "pcp", "fdh", "fibre distribution hub", "fiber distribution hub",
-            "primary connection point", "hub", "odf", "olt", "flexibility point", "splitter cabinet"],
+            "primary connection point", "hub", "odf", "olt", "flexibility point", "splitter cabinet",
+            "fiber hub", "fibre hub", "hub cabinet", "fdh cabinet"],
     "CH": ["joint box", "jb", "chamber", "underground chamber", "footway box", "fw", "carriageway box", "cw",
-           "manhole", "handhole", "hand hole", "pit", "toby", "access chamber", "box"],
-    "POLE": ["pole", "telegraph pole", "wooden pole", "wood pole", "tp", "wp", "column", "steel pole"],
+           "manhole", "handhole", "hand hole", "pit", "toby", "access chamber", "box",
+           "vault", "hh", "pull box", "pullbox", "flowerpot", "ug vault", "handhole vault"],
+    "POLE": ["pole", "telegraph pole", "wooden pole", "wood pole", "tp", "wp", "column", "steel pole",
+             "utility pole", "joint use pole"],
     "SC": ["splice", "splice closure", "splice joint", "closure", "joint closure", "aggregation node", "agn",
-           "joint", "enclosure", "sj", "splice enclosure", "fibre joint"],
+           "joint", "enclosure", "sj", "splice enclosure", "fibre joint", "splice case", "fosc", "fiber splice",
+           "splice point"],
     "DP": ["distribution point", "dp", "cbt", "customer access point", "access point", "nap", "multiport",
-           "terminal", "dpt", "fat", "drop point", "premises dp"],
+           "terminal", "dpt", "fat", "drop point", "premises dp", "mst", "multiport service terminal", "pedestal",
+           "ped", "drop terminal", "service terminal"],
     "UG": ["duct", "underground", "ug", "subduct", "trench", "proposed duct", "duct route", "in duct",
-           "underground cable", "buried"],
-    "OH": ["overhead", "aerial", "oh", "catenary", "drop wire", "pole route", "overhead cable", "aerial cable"],
+           "underground cable", "buried", "conduit", "bore", "directional bore", "hdd", "innerduct", "microduct",
+           "underground fiber", "underground fibre", "buried fiber"],
+    "OH": ["overhead", "aerial", "oh", "catenary", "drop wire", "pole route", "overhead cable", "aerial cable",
+           "strand", "aerial strand", "aerial fiber", "aerial fibre", "lashed", "overlash", "messenger"],
 }
 POINT_TYPES = ("CAB", "CH", "POLE", "SC", "DP")
 LINE_TYPES = ("UG", "OH")
@@ -89,11 +96,10 @@ def find_frame_panel(img):
     cnts, _ = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     quads = []
     for c in cnts:
-        a = cv2.contourArea(c)
-        if a < 0.03 * h * w:
-            continue
         hull = cv2.convexHull(c)
         ha = cv2.contourArea(hull)
+        if ha < 0.03 * h * w:              # hull, not contour: a frame cut open by the scan edge encloses nothing
+            continue
         rect = cv2.minAreaRect(hull)
         ra = max(rect[1][0] * rect[1][1], 1)
         if ha / ra > 0.85:

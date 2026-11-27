@@ -2,9 +2,10 @@
 
     python -m fibrelocate.pipeline drawing.pdf [--hint "Rugby"] [--out out_dir]
 
-Outputs <name>[_p<page>].geojson (WGS84, with British National Grid coordinates in
-properties) and .result.json (transform, confidence, timings, log). Multi-page PDFs give
-one result per sheet. No GIS data is read from the drawing; no model API is called.
+Outputs <name>[_p<page>].geojson (WGS84, with the region's grid coordinates in properties:
+British National Grid in the UK, State Plane feet in the US) and .result.json (transform,
+confidence, timings, log). Multi-page PDFs give one result per sheet. No GIS data is read
+from the drawing; no model API is called.
 """
 from __future__ import annotations
 
@@ -16,16 +17,13 @@ import re
 import time
 
 import numpy as np
-from pyproj import Transformer
 from scipy.spatial import cKDTree
 
 from .readers import read_any, pdf_page_count
 from .refmap import RefMap
 from .geom import apply, fit_similarity, fit_homography, decompose_similarity
 from . import locate, schematic
-
-_TO_WGS84 = Transformer.from_crs("EPSG:27700", "EPSG:4326", always_xy=True)
-_TO_BNG = Transformer.from_crs("EPSG:4326", "EPSG:27700", always_xy=True)
+from .regions import transformer
 ID_RE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$")
 
 
@@ -80,11 +78,20 @@ def assemble(ir, geo, result):
     return result
 
 
+def region_info(R):
+    """What a result needs to know about its reference map to be exported correctly."""
+    p = R.prof
+    return dict(region=R.region, area=p.get("label"), crs=R.crs, export_crs=R.export_crs,
+                export_units=p["export_units"], export_name=p["export_name"], coord_cols=list(p["coord_cols"]),
+                attribution=p["attribution"])
+
+
 def run_sheet(ir, R, hints=None, progress=None):
     progress = progress or (lambda *a: None)
     t0 = time.time()
     log = []
-    result = dict(reader=ir.kind, page=ir.page, n_pages=ir.n_pages, notes=list(ir.notes), hints=list(hints or []))
+    result = dict(reader=ir.kind, page=ir.page, n_pages=ir.n_pages, notes=list(ir.notes), hints=list(hints or []),
+                  **region_info(R))
     if ir.is_schematic:
         progress("Placing schematic nodes from their labels")
         res = schematic.place(R, ir, log, hints)
@@ -112,7 +119,7 @@ def solve_manual(R, ir, pairs, log=None):
     pairs: [{"px": [u, v], "lat": .., "lng": ..}, ...]"""
     log = log if log is not None else []
     Pw = apply(ir.A_prev2w, [p["px"] for p in pairs])
-    bx, by = _TO_BNG.transform([p["lng"] for p in pairs], [p["lat"] for p in pairs])
+    bx, by = R.from_wgs84.transform([p["lng"] for p in pairs], [p["lat"] for p in pairs])
     Q = np.c_[bx, by]
     H0 = fit_similarity(Pw, Q)
     cp_res0 = float(np.hypot(*(apply(H0, Pw) - Q).T).max()) if len(pairs) > 2 else 0.0
@@ -157,20 +164,29 @@ def write_outputs(result, out_dir, stem):
 
 
 def to_geojson(result):
+    crs = result.get("crs", "EPSG:27700")
+    xcrs = result.get("export_crs", crs)
+    cols = result.get("coord_cols") or ["easting", "northing"]
+    to_ll = transformer(crs, "EPSG:4326")
+    to_x = transformer(crs, xcrs)
     feats = []
     for i, e in enumerate(result.get("elements", [])):
-        lon, lat = _TO_WGS84.transform(e["x"], e["y"])
+        lon, lat = to_ll.transform(e["x"], e["y"])
+        ex, ey = to_x.transform(e["x"], e["y"])
         props = {k: v for k, v in e.items() if k not in ("x", "y")}
-        props.update(easting=round(e["x"], 2), northing=round(e["y"], 2), fid=i)
+        props.update({cols[0]: round(ex, 2), cols[1]: round(ey, 2), "fid": i})
         feats.append(dict(type="Feature", geometry=dict(type="Point", coordinates=[round(lon, 7), round(lat, 7)]), properties=props))
     for j, r in enumerate(result.get("routes", [])):
         c = np.asarray(r["coords"])
-        lon, lat = _TO_WGS84.transform(c[:, 0], c[:, 1])
+        lon, lat = to_ll.transform(c[:, 0], c[:, 1])
         feats.append(dict(type="Feature", geometry=dict(type="LineString", coordinates=np.c_[lon, lat].round(7).tolist()),
                           properties=dict(type=r["type"], fid=len(feats))))
     return dict(type="FeatureCollection", features=feats,
                 properties=dict(source=result.get("input"), page=result.get("page"), status=result["status"],
-                                attribution="Reference map: contains OS data (c) Crown copyright and database right 2026"))
+                                region=result.get("region", "gb"), crs=crs, export_crs=xcrs,
+                                export_units=result.get("export_units", "m"), export_name=result.get("export_name"),
+                                coord_cols=cols, attribution="Reference map: " + result.get(
+                                    "attribution", "contains OS data (c) Crown copyright and database right 2026")))
 
 
 def main():
@@ -178,7 +194,7 @@ def main():
     ap.add_argument("drawings", nargs="+")
     ap.add_argument("--ref", default=os.path.join(os.path.dirname(__file__), "..", "data", "ref_gb"))
     ap.add_argument("--out", default="out")
-    ap.add_argument("--hint", action="append", help="town, village or postcode to help locate the drawing")
+    ap.add_argument("--hint", action="append", help="town, village, postcode or ZIP code to help locate the drawing")
     a = ap.parse_args()
     t = time.time()
     R = RefMap(a.ref, log=print)

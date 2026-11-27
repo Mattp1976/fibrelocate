@@ -23,15 +23,22 @@ import shapely
 from shapely.geometry import box, Point
 
 from .geom import apply, similarity, fit_similarity, fit_homography, angdiff_pi, decompose_similarity
-from .refmap import sample_lines, norm_name
+from .refmap import sample_lines, norm_name, has_name
 
-NON_STREET = re.compile(r"^(LEGEND|KEY|SCALE|NORTH|N|DATE|REV|CLIENT|PROJECT|TITLE|DRAWING|AREA|LOCATION|SITE)\b", re.I)
+NON_STREET = re.compile(r"^(LEGEND|KEY|SCALE|NORTH|N|DATE|REV|CLIENT|PROJECT|TITLE|DRAWING|AREA|LOCATION|SITE|MATCH ?LINE|"
+                        r"STA|STATION|SHEET|PERMIT|PROPOSED|EXISTING|GRAPHIC SCALE)\b", re.I)
 # drawing vocabulary that must never be read as a place (CLIENT ~ Clent, SCALE ~ Scales, TITLE ~ Titley, Chamber ~ Camber)
 SHEET_WORDS = {"CLIENT", "PROJECT", "TITLE", "SCALE", "DATE", "REV", "REVISION", "DRAWING", "DRAWING NO", "DRAWN", "CHECKED",
                "APPROVED", "AREA", "LOCATION", "SITE", "LEGEND", "KEY", "NORTH", "SHEET", "STATUS", "NOTES", "PHASE",
                "DESIGN", "LOW LEVEL DESIGN", "HIGH LEVEL DESIGN", "AS BUILT", "AS BUILT RECORD", "SCHEMATIC", "CABINET",
                "CHAMBER", "POLE", "JOINT", "CLOSURE", "DUCT", "CABLE", "ROUTE", "OVERHEAD", "UNDERGROUND", "SPLICE",
-               "DISTRIBUTION", "BASE MAPPING", "COPYRIGHT", "CROWN", "CONTAINS", "UNITS", "METRES", "MILES"}
+               "DISTRIBUTION", "BASE MAPPING", "COPYRIGHT", "CROWN", "CONTAINS", "UNITS", "METRES", "MILES",
+               # US drawing vocabulary
+               "MATCH LINE", "MATCHLINE", "STATION", "PERMIT", "ENGINEER", "CONTRACTOR", "PREPARED", "PREPARED FOR",
+               "PREPARED BY", "OWNER", "JOB", "JOB NO", "WORK ORDER", "PROPOSED", "EXISTING", "AERIAL", "STRAND",
+               "CONDUIT", "BORE", "DIRECTIONAL BORE", "HANDHOLE", "VAULT", "PEDESTAL", "TERMINAL", "FIBER", "FIBRE",
+               "FEET", "FOOT", "INCH", "GRAPHIC SCALE", "UTILITY", "RIGHT OF WAY", "EDGE OF PAVEMENT", "CURB",
+               "CALL BEFORE YOU DIG", "ONE CALL", "SHEET INDEX", "CONSTRUCTION", "PLAN", "PLAN VIEW", "DETAIL"}
 
 
 def _is_sheet_word(text):
@@ -69,7 +76,7 @@ def place_observations(R, lines, hints=None):
     """Town / village names and postcodes from the title block (and any user hint)."""
     out = []
     for h in (hints or []):
-        for p in R.match_postcodes(h):
+        for p in R.match_postcodes(h, hint=True):
             out.append(dict(name=p["pc"], score=100.0, x=p["x"], y=p["y"], kind="postcode", weight=3.0))
         for name, sc in R.match_place(h, limit=2, cutoff=88):
             for _, p in R.place_points(name).head(6).iterrows():
@@ -129,7 +136,7 @@ def coarse_candidates(R, obs, places, max_cands=4):
     gate = np.minimum(1.0, nlab / 2.0) if lab_inst else np.ones(len(C))
     for p in places:
         d = np.hypot(C[:, 0] - p["x"], C[:, 1] - p["y"])
-        rad = 1500.0 if p.get("kind") == "postcode" else 2500.0
+        rad = R.postcode_radius if p.get("kind") == "postcode" else R.place_radius
         g = np.ones(len(C)) if p.get("kind") == "hint" else gate
         support += g * p.get("weight", 1.2) * np.exp(-(d / rad) ** 2) * (p["score"] / 100)
     order = np.argsort(-support)
@@ -146,7 +153,7 @@ def coarse_candidates(R, obs, places, max_cands=4):
 
 def _label_samples(roads, o):
     names = [n for n, _ in o["matches"]]
-    sel = roads[roads["name"].isin(names)]
+    sel = roads[has_name(roads, names)]
     if len(sel) == 0:
         return None
     pts, dirs = sample_lines(sel.geometry.values, step=2.5)
@@ -251,7 +258,7 @@ def reference_points(R, bounds, mode, step=1.0):
     return pts
 
 
-def icp(P, H0, Q, tree, model="similarity", iters=45, schedule=(16, 12, 9, 7, 5, 4, 3.5, 3, 2.5)):
+def icp(P, H0, Q, tree, model="similarity", iters=45, schedule=(16, 12, 9, 7, 5, 4, 3.5, 3, 2.5), scale=None):
     H = H0.copy()
     probe = P[np.linspace(0, len(P) - 1, min(len(P), 50)).astype(int)]
     for k in range(iters):
@@ -264,7 +271,7 @@ def icp(P, H0, Q, tree, model="similarity", iters=45, schedule=(16, 12, 9, 7, 5,
         r = d[ok] / dmax
         w = (1 - r ** 2) ** 2
         if model == "similarity":
-            Hn = fit_similarity(P[ok], Q[j[ok]], w)
+            Hn = fit_similarity(P[ok], Q[j[ok]], w, scale=scale)
         else:
             Hn = fit_homography(P[ok], Q[j[ok]], w)
         move = np.hypot(*(apply(Hn, probe) - apply(H, probe)).T).max()
@@ -289,14 +296,19 @@ def frame_bounds(H, frame_w, base_pts, margin=90.0):
     return (x0, y0, x1, y1)
 
 
-def scale_candidates(ir):
+STD_SCALES = {"gb": (1250, 1000, 500, 2500, 2000, 5000),
+              # US engineering scales: 1" = 100', 50', 200', 40', 30' (1:1200, 1:600, ...)
+              "us": (1200, 600, 2400, 480, 360, 1000)}
+
+
+def scale_candidates(ir, region="gb"):
     """Metres per W unit."""
     if ir.kind == "dxf":
         if ir.unit_m:
             return [ir.unit_m]
         return [1.0, 0.001, 0.01, 0.0254]
     base = ir.unit_m                                   # paper metres per W unit
-    std = (1250, 1000, 500, 2500, 2000, 5000)
+    std = STD_SCALES.get(region, STD_SCALES["gb"])
     if ir.scale_hint:
         c = [base * ir.scale_hint]
         if ir.kind == "raster":                      # paper size assumed: allow other A-sizes
@@ -318,7 +330,7 @@ def label_consistency(R, obs, H, tol=14.0):
     ok = 0
     for o, p in zip(obs, P):
         names = [n for n, _ in o["matches"][:2]]
-        sel = roads[roads["name"].isin(names)]
+        sel = roads[has_name(roads, names)]
         if len(sel) and float(shapely.distance(sel.geometry.values, Point(*p)).min()) < tol:
             ok += 1
     return ok / len(obs)
@@ -335,7 +347,7 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     cands = coarse_candidates(R, obs, places)
     if not cands:
         return dict(status="failed", reason="no street or place names matched", log=log, obs=obs)
-    scales = scale_candidates(ir)
+    scales = scale_candidates(ir, R.region)
     best = None
     tried = 0
     for (cx, cy, sup, nl) in cands[:3]:
@@ -368,6 +380,18 @@ def georeference(R, ir, log=None, hints=None, progress=None):
             break
     if best is None:
         return dict(status="failed", reason="no consistent pose found", log=log, obs=obs)
+    # a vector PDF states its scale exactly: if the fit agrees to within 2.5 %, hold the stated scale
+    # (the drafted base map's own distortions otherwise leak into the scale)
+    held = False
+    if ir.kind == "pdf" and ir.scale_hint and ir.unit_m and not ir.is_schematic:
+        s_st = ir.unit_m * ir.scale_hint
+        s_fit = decompose_similarity(best["H"])[0]
+        if abs(s_fit / s_st - 1) < 0.025:
+            Hf, inl_f, med_f, d_f = icp(ir.base_pts, best["H"], best["Q"], best["tree"], iters=30,
+                                        schedule=(6, 5, 4, 3.5, 3, 2.5), scale=s_st)
+            if inl_f >= best["inl"] - 0.02:
+                best.update(H=Hf, inl=inl_f, med=med_f, d=d_f, lc=label_consistency(R, obs, Hf))
+                held = True
     # projective refinement for scans (paper distortion, skewed scanning)
     model = "similarity"
     H_sim = best["H"].copy()
@@ -380,6 +404,8 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     s, psi, t = decompose_similarity(H_sim)
     log.append(f"pose: matched {best['hyp']['nlab']} labels; ICP ({best['mode']}) inliers@3m={best['inl']:.2f}, "
                f"median residual={best['med']:.2f} m; model={model}; tried {tried} hypotheses")
+    if held:
+        log.append(f"scale held at the stated 1:{ir.scale_hint}")
     log.append(f"self-check: {best['lc']:.0%} of matched street labels sit on their street under the final pose")
     lc_ok = best["lc"] >= (0.6 if len(obs) >= 4 else 0.5)
     status = "located" if (best["inl"] >= 0.35 and best["hyp"]["nlab"] >= 2 and lc_ok) else "uncertain"

@@ -64,7 +64,11 @@ class SheetIR:
 
 
 SCALE_RE = re.compile(r"(?<![\d/.])1\s*:\s*(\d{3,6})(?![\d/])")
-STD_SCALES = (200, 250, 500, 1000, 1250, 2000, 2500, 5000, 10000)
+# US engineering scales: 1" = 100' (1:1200), 1 IN = 50 FT (1:600) ...
+US_SCALE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:\"|''|\u201d|IN(?:CH(?:ES)?)?\.?)\s*=\s*(\d+(?:\.\d+)?)\s*"
+                         r"(?:'|\u2019|FT\.?|FEET|FOOT)", re.I)
+US_SCALE_LOOSE = re.compile(r"(?<![\d.])1\s*(?:\"|''|\u201d|IN\.?|INCH)?\s*=\s*(\d{2,4})(?!\d)")
+STD_SCALES = (200, 250, 500, 1000, 1250, 2000, 2500, 5000, 10000, 120, 240, 360, 480, 600, 1200, 2400, 4800)
 ID_RE = re.compile(r"\b([A-Z]{1,4})[- ]?(\d{2,5})\b")
 
 
@@ -76,6 +80,20 @@ def _title_info(panel_texts):
         if m and 100 <= int(m.group(1)) <= 100000:
             scale = int(m.group(1))
             break
+    if scale is None:                      # US: 1" = 100' -> 1:1200
+        for s in sorted(lines, key=lambda x: 0 if "SCALE" in x.upper() else 1):
+            m = US_SCALE_RE.search(s)
+            if m and float(m.group(1)) > 0:
+                v = int(round(float(m.group(2)) * 12.0 / float(m.group(1))))
+                if 60 <= v <= 100000:
+                    scale = v
+                    break
+            m = US_SCALE_LOOSE.search(s) if "SCALE" in s.upper() else None
+            if m:                          # OCR dropped the inch / foot marks
+                v = int(m.group(1)) * 12
+                if 120 <= v <= 12000:
+                    scale = v
+                    break
     if scale is None:                      # OCR often reads "1:1250" as "11250" / "111250"
         for s in lines:
             if "SCALE" in s.upper() or "@" in s:
@@ -87,7 +105,8 @@ def _title_info(panel_texts):
             if scale:
                 break
     joined = " ".join(lines).upper()
-    schem = ("SCHEMATIC" in joined) or ("NOT TO SCALE" in joined) or ("N.T.S" in joined)
+    schem = ("SCHEMATIC" in joined) or ("NOT TO SCALE" in joined) or ("N.T.S" in joined) or \
+        bool(re.search(r"\bNTS\b", joined))
     return lines, scale, schem
 
 
@@ -369,9 +388,11 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
     img_wb, paper = vision.white_balance(img)
     frame, panel = vision.find_frame_panel(img)
     fmask = vision.quad_mask(img.shape, frame, shrink_px=int(1.0 * px_mm))
-    lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB).astype(np.float32)
+    # colour present? Count clearly chromatic pixels on the white-balanced sheet (paper tint removed). A sparse
+    # US design (white space, grey right-of-way lines) can have well under 0.5% coloured ink, so no percentile test.
+    lab = cv2.cvtColor(img_wb[::4, ::4], cv2.COLOR_RGB2LAB).astype(np.float32)
     chroma = np.hypot(lab[:, :, 1] - 128, lab[:, :, 2] - 128)
-    gray_mode = bool(np.percentile(chroma[::7, ::7], 99.5) < 6)
+    gray_mode = bool((chroma > 18).mean() < 0.0001)
     timings["frame"] = time.time() - t0
     t0 = time.time()
     if have_text_layer:

@@ -1,8 +1,9 @@
 """Reference mapping system: road network, street-name gazetteer, buildings, places.
 
-Built from Ordnance Survey open data (OS Open Roads + OS VectorMap District),
-used under the Open Government Licence. Contains OS data (c) Crown copyright and
-database right 2026.
+UK stores are built from Ordnance Survey open data (OS Open Roads, OS Open Names, OS
+VectorMap District) under the Open Government Licence: contains OS data (c) Crown
+copyright and database right 2026. US stores are built from Census TIGER/Line (public
+domain). A store's meta.json names its region; see regions.py for what differs.
 """
 from __future__ import annotations
 
@@ -57,12 +58,9 @@ def norm_name(s: str | None) -> str | None:
     return " ".join(out) if out else None
 
 
-# Half-widths (metres) used to model kerb lines ("casings") from centrelines.
-HALF_WIDTH = {
-    "Motorway": 9.0, "A Road": 5.0, "B Road": 4.5, "Minor Road": 4.0,
-    "Local Road": 3.5, "Local Access Road": 3.0, "Restricted Local Access Road": 2.75,
-    "Secondary Access Road": 2.5,
-}
+# Half-widths (metres) used to model kerb lines ("casings") from centrelines (UK; US in regions.py).
+from .regions import HALF_WIDTH_GB as HALF_WIDTH  # noqa: E402
+from .regions import profile, norm_name_us, place_queries_us, ZIP_STRICT, ZIP_ANY, transformer  # noqa: E402
 
 
 POSTCODE_RE = re.compile(r"\b([A-Z]{1,2}[0-9][0-9A-Z]?)\s*([0-9][A-Z]{2})\b")
@@ -79,15 +77,29 @@ class RefMap:
 
     def __init__(self, ref_dir: str, cache_tiles: int = 600, fetch_buildings: bool = True, log=None):
         from collections import OrderedDict
+        import json
         self.ref_dir = ref_dir
         self.log = log or (lambda m: None)
-        self.fetch_buildings = fetch_buildings
+        mp = os.path.join(ref_dir, "meta.json")
+        self.meta = json.load(open(mp)) if os.path.exists(mp) else {}
+        self.prof = profile(self.meta)
+        self.region = self.prof["region"]
+        self.crs = self.prof["crs"]
+        self.export_crs = self.prof["export_crs"]
+        self.half_width = self.prof["half_width"]
+        self.postcode_radius = self.prof["postcode_radius"]
+        self.place_radius = self.prof["place_radius"]
+        self.has_buildings = bool(self.prof["buildings"])
+        self.norm = norm_name_us if self.region == "us" else norm_name
+        self.fetch_buildings = fetch_buildings and self.has_buildings
+        self.to_wgs84 = transformer(self.crs, "EPSG:4326")
+        self.from_wgs84 = transformer("EPSG:4326", self.crs)
         self.streets = pd.read_parquet(os.path.join(ref_dir, "streets.parquet"))
         self.S_b = self.streets[["minx", "miny", "maxx", "maxy"]].values
         self.name_to_iids = self.streets.reset_index().groupby("name")["index"].apply(list).to_dict()
         self.street_names = list(self.name_to_iids.keys())
         pl = pd.read_parquet(os.path.join(ref_dir, "places.parquet"))
-        pl["rank"] = pl["kind"].map(PLACE_RANK).fillna(9)
+        pl["rank"] = pl["kind"].map(self.prof["place_rank"]).fillna(9)
         self.places = pl.sort_values("rank").reset_index(drop=True)
         self._place_idx = self.places.reset_index().groupby("name")["index"].apply(list).to_dict()
         self.place_names = list(self._place_idx.keys())
@@ -121,14 +133,14 @@ class RefMap:
         parts = [t for ix in range(ix0, ix1 + 1) for iy in range(iy0, iy1 + 1)
                  if (t := self._tile(f"{ix}_{iy}")) is not None]
         if not parts:
-            return gpd.GeoDataFrame({"name1": [], "name": [], "function": []}, geometry=[], crs="EPSG:27700")
+            return gpd.GeoDataFrame({"name1": [], "name": [], "function": []}, geometry=[], crs=self.crs)
         g = pd.concat(parts, ignore_index=True) if len(parts) > 1 else parts[0]
         m = shapely.intersects(g.geometry.values, box(*bounds))
         return g[m]
 
     def street_lines(self, names, bounds):
         r = self.roads_in(bounds)
-        return r[r["name"].isin(set(names))]
+        return r[has_name(r, names)]
 
     # ---- buildings (per 100 km square, fetched on first use) ----------------
     def _bld_square(self, sq):
@@ -151,6 +163,8 @@ class RefMap:
 
     def buildings_in(self, bounds):
         from .build_reference import bng_square
+        if not self.has_buildings:
+            return gpd.GeoDataFrame(geometry=[], crs=self.crs)
         x0, y0, x1, y1 = bounds
         sqs = {bng_square(x, y) for x in (x0, x1) for y in (y0, y1)} - {None}
         parts = []
@@ -161,7 +175,7 @@ class RefMap:
             idx = tree.query(box(*bounds))
             parts.append(g.iloc[np.sort(idx)])
         if not parts:
-            return gpd.GeoDataFrame(geometry=[], crs="EPSG:27700")
+            return gpd.GeoDataFrame(geometry=[], crs=self.crs)
         return pd.concat(parts, ignore_index=True)
 
     # ---- gazetteer ------------------------------------------------------------
@@ -171,21 +185,33 @@ class RefMap:
         return self.streets[m]
 
     def match_street(self, text: str, limit: int = 4, cutoff: float = 82):
-        q = norm_name(text)
+        q = self.norm(text)
         if not q or len(q) < 4:
             return []
         res = process.extract(q, self.street_names, scorer=fuzz.ratio, limit=limit, score_cutoff=cutoff)
         return [(name, score) for name, score, _ in res]
 
     def match_place(self, text: str, limit: int = 3, cutoff: float = 88):
-        q = norm_name(text)
-        if not q or len(q) < 4:
-            return []
-        res = process.extract(q, self.place_names, scorer=fuzz.ratio, limit=limit, score_cutoff=cutoff)
-        return [(name, score) for name, score, _ in res]
+        qs = place_queries_us(text) if self.region == "us" else [norm_name(text)]
+        best = {}
+        for k, q in enumerate(qs):
+            if not q or len(q) < 4:
+                continue
+            if k > 0 and any(v >= 99.5 for v in best.values()):     # written form matched exactly ("Union City")
+                break
+            for name, score, _ in process.extract(q, self.place_names, scorer=fuzz.ratio, limit=limit, score_cutoff=cutoff):
+                best[name] = max(best.get(name, 0), score)
+        return sorted(best.items(), key=lambda kv: -kv[1])[:limit]
 
-    def match_postcodes(self, text: str):
+    def match_postcodes(self, text: str, hint: bool = False):
         out = []
+        if self.region == "us":
+            t = str(text).upper()
+            for z in (ZIP_ANY if hint else ZIP_STRICT).findall(t):
+                i = int(np.searchsorted(self._pc_keys, z))
+                if i < len(self._pc_keys) and self._pc_keys[i] == z:
+                    out.append(dict(pc=str(self._pc_disp[i]), x=float(self._pc_xy[i, 0]), y=float(self._pc_xy[i, 1])))
+            return out
         for a, b in POSTCODE_RE.findall(str(text).upper()):
             k = a + b
             i = int(np.searchsorted(self._pc_keys, k))
@@ -199,7 +225,7 @@ class RefMap:
     def place_points(self, name: str):
         idx = self._place_idx.get(name, [])
         d = self.places.loc[idx]
-        return gpd.GeoDataFrame(d, geometry=gpd.points_from_xy(d["x"], d["y"]), crs="EPSG:27700")
+        return gpd.GeoDataFrame(d, geometry=gpd.points_from_xy(d["x"], d["y"]), crs=self.crs)
 
     # ---- sampling helpers for registration --------------------------------
     def sample_centrelines(self, bounds, step=2.0, functions=None):
@@ -212,7 +238,7 @@ class RefMap:
         r = self.roads_in(bounds)
         if len(r) == 0:
             return []
-        hw = r["function"].map(HALF_WIDTH).fillna(3.0).values * width_scale
+        hw = r["function"].map(self.half_width).fillna(3.0).values * width_scale
         polys = shapely.buffer(r.geometry.values, hw, quad_segs=4, cap_style="flat", join_style="round")
         merged = shapely.union_all(polys)
         bnd = shapely.boundary(merged)
@@ -221,6 +247,14 @@ class RefMap:
     def building_lines(self, bounds):
         b = self.buildings_in(bounds)
         return list(shapely.boundary(b.geometry.values)) if len(b) else []
+
+
+def has_name(roads, names):
+    """Boolean mask: road rows carrying any of `names` (US rows carry all their names in 'names')."""
+    want = set(names)
+    if "names" in roads.columns:
+        return roads["names"].fillna("").map(lambda s: any(n in want for n in s.split("|"))).values.astype(bool)
+    return roads["name"].isin(want).values
 
 
 def sample_lines(geoms, step=2.0):

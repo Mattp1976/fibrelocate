@@ -24,6 +24,7 @@ from reportlab.lib.units import mm as MM
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fibrelocate.refmap import RefMap, HALF_WIDTH, norm_name  # noqa: E402
+from fibrelocate.regions import norm_place_us, place_queries_us  # noqa: E402
 
 A3W, A3H = 420.0, 297.0
 FRAME = (10.0, 10.0, 308.0, 287.0)          # map frame on the sheet, mm
@@ -73,7 +74,85 @@ STYLES = {
         ids=dict(CAB="PCP{:02d}", CH="UC{:04d}", POLE="WP{:03d}", SC="SJ{:02d}", DP="DPT{:03d}"),
         blocks=dict(CAB="PCP_CAB", CH="UC_JB", POLE="WP_POLE", SC="SJ_SPLICE", DP="DPT_DIST")),
 }
+# US operators (fictional): US kit names, ID formats and drafting habits
+STYLES.update({
+    "keystone": dict(
+        us=True, operator="Keystone Fiber Partners LLC", base_ink=(0.15, 0.15, 0.15), bld_fill=(0.9, 0.9, 0.9), bld_line=(0.6, 0.6, 0.6),
+        sym=dict(CAB=("rect_filled", (0.75, 0.10, 0.10)), CH=("square_open", (0.10, 0.45, 0.15)),
+                 POLE=("circle_open", (0.15, 0.15, 0.15)), SC=("triangle_filled", (0.85, 0.40, 0.0)),
+                 DP=("circle_filled", (0.0, 0.35, 0.80))),
+        routes=dict(UG=((0.10, 0.50, 0.15), "solid"), OH=((0.80, 0.10, 0.10), "dash")),
+        labels=dict(CAB="Fiber distribution hub (FDH)", CH="Handhole (HH)", POLE="Utility pole", SC="Splice case",
+                    DP="MST terminal", UG="Underground conduit (bore)", OH="Aerial fiber on strand"),
+        ids=dict(CAB="FDH-{:02d}", CH="HH-{:04d}", POLE="P-{:03d}", SC="SC-{:02d}", DP="MST-{:03d}"),
+        blocks=dict(CAB="FDH", CH="HANDHOLE_17X30", POLE="POLE_EX", SC="SPLICE_CASE", DP="MST_8PORT")),
+    "libertyfiber": dict(
+        us=True, operator="Liberty Fiber Networks", base_ink=(0.30, 0.30, 0.33), bld_fill=(0.9, 0.9, 0.9), bld_line=(0.6, 0.6, 0.6),
+        sym=dict(CAB=("rect_diag", (0.35, 0.10, 0.55)), CH=("square_cross", (0.0, 0.45, 0.60)),
+                 POLE=("circle_filled", (0.40, 0.25, 0.10)), SC=("diamond_filled", (0.80, 0.0, 0.30)),
+                 DP=("circle_dot", (0.85, 0.45, 0.0))),
+        routes=dict(UG=((0.0, 0.45, 0.60), "solid"), OH=((0.40, 0.25, 0.10), "dash")),
+        labels=dict(CAB="Fiber hub cabinet", CH="Vault", POLE="Pole (existing)", SC="Splice closure (FOSC)",
+                    DP="Pedestal", UG="Directional bore (HDD)", OH="Aerial strand"),
+        ids=dict(CAB="HUB{:02d}", CH="V{:04d}", POLE="PL{:04d}", SC="FOSC{:02d}", DP="PED{:03d}"),
+        blocks=dict(CAB="HUB_CAB", CH="VAULT_24X36", POLE="POLE", SC="FOSC", DP="PEDESTAL")),
+    "gardenstate": dict(
+        us=True, operator="Garden State Broadband Co.", base_ink=(0.0, 0.0, 0.0), bld_fill=(0.9, 0.9, 0.9), bld_line=(0.6, 0.6, 0.6),
+        sym=dict(CAB=("rect_filled", (0.0, 0.30, 0.65)), CH=("square_open", (0.60, 0.10, 0.60)),
+                 POLE=("circle_open", (0.0, 0.30, 0.65)), SC=("triangle_open", (0.60, 0.10, 0.60)),
+                 DP=("diamond_open", (0.0, 0.50, 0.45))),
+        routes=dict(UG=((0.60, 0.10, 0.60), "solid"), OH=((0.0, 0.30, 0.65), "dash")),
+        labels=dict(CAB="FDH cabinet", CH="HH / pull box", POLE="Pole", SC="Splice", DP="Multiport terminal",
+                    UG="UG fiber in conduit", OH="Aerial fiber"),
+        ids=dict(CAB="FDH{:02d}", CH="HH{:03d}", POLE="P{:04d}", SC="S{:02d}", DP="T{:03d}"),
+        blocks=dict(CAB="FDH_CAB", CH="HH_PULLBOX", POLE="UTIL_POLE", SC="SPLICE", DP="TERMINAL")),
+})
 SYM_MM = dict(CAB=(4.0, 2.4), CH=(2.6, 2.6), POLE=(2.3, 2.3), SC=(2.9, 2.9), DP=(2.0, 2.0))
+US_NET_FUNCS = ["Local Road", "Secondary Road"]
+
+
+def place_key(R, town):
+    return norm_place_us(place_queries_us(town)[-1].title()) if R.region == "us" else norm_name(town)
+
+
+def us_label(name, rng):
+    """How a US drafter writes a TIGER name: upper case, routes in local shorthand."""
+    if not isinstance(name, str):
+        return name
+    import re as _re
+    u = name.upper()
+    m = _re.match(r"^STATE RTE (\d+[A-Z]?)(.*)$", u)
+    if m:
+        return rng.choice([f"RT {m.group(1)}", f"ROUTE {m.group(1)}", f"NJ-{m.group(1)}", f"STATE RTE {m.group(1)}"]) + m.group(2)
+    m = _re.match(r"^US HWY (\d+[A-Z]?)(.*)$", u)
+    if m:
+        return rng.choice([f"US {m.group(1)}", f"ROUTE {m.group(1)}", f"US RT {m.group(1)}", f"US HWY {m.group(1)}"]) + m.group(2)
+    m = _re.match(r"^CO(?:UNTY)? (?:RD|HWY|ROUTE)? ?(\d+[A-Z]?)(.*)$", u)
+    if m:
+        return rng.choice([f"CR {m.group(1)}", f"COUNTY RD {m.group(1)}", f"CO RD {m.group(1)}"]) + m.group(2)
+    return u
+
+
+def site_roads(R, poly):
+    """US roads around a site, split at every intersection, as a graph-ready frame (TIGER features run
+    through junctions; Open Roads links stop at them)."""
+    import geopandas as gpd
+    from shapely.strtree import STRtree
+    src = R.roads_in(poly.buffer(80).bounds)
+    src = src[shapely.intersects(src.geometry.values, poly.buffer(80))].reset_index(drop=True)
+    noded = shapely.node(shapely.MultiLineString(list(src.geometry.values)))
+    segs = [g for g in noded.geoms if g.length > 0.5]
+    tree = STRtree(src.geometry.values)
+    mids = shapely.line_interpolate_point(segs, 0.5, normalized=True)
+    idx = tree.query_nearest(mids, all_matches=False)[1]
+    def nid(xy):
+        return int(round(xy[0] * 2)) * 10_000_000_000 + int(round(xy[1] * 2))
+    rows = []
+    for g, j in zip(segs, idx):
+        c = np.asarray(g.coords)
+        rows.append(dict(name1=src.at[j, "name1"], name=src.at[j, "name"], function=src.at[j, "function"],
+                         startNode=nid(c[0]), endNode=nid(c[-1]), geometry=g))
+    return gpd.GeoDataFrame(rows, geometry="geometry", crs=R.crs)
 
 
 # ==========================================================================
@@ -151,26 +230,28 @@ def offset_path(line: LineString, d0, d1, off, step=3.0):
 # site + network
 # ==========================================================================
 def pick_site(R: RefMap, town: str, rng, w_m, h_m, phi, min_len, max_len, min_names=5):
-    pp = R.place_points(norm_name(town))
+    pp = R.place_points(place_key(R, town))
     c = np.array([pp.geometry.iloc[0].x, pp.geometry.iloc[0].y])
+    us = R.region == "us"
     for _ in range(400):
         cx, cy = c + rng.normal(0, 700, 2)
         poly = frame_poly_world(cx, cy, w_m, h_m, phi)
         roads = R.roads_in(poly.bounds)
         roads = roads[roads.intersects(poly)]
-        loc = roads[roads["function"].isin(["Local Road", "Minor Road"])]
+        loc = roads[roads["function"].isin(["Local Road", "Secondary Road"] if us else ["Local Road", "Minor Road"])]
         L = shapely.intersection(loc.geometry.values, poly)
         tot = float(np.sum(shapely.length(L)))
         names = set(roads["name1"].dropna())
-        if min_len <= tot <= max_len and len(names) >= min_names and len(R.buildings_in(poly.bounds)) > 8:
+        if min_len <= tot <= max_len and len(names) >= min_names and (us or len(R.buildings_in(poly.bounds)) > 8):
             return cx, cy, poly
     raise RuntimeError(f"no site found for {town}")
 
 
 def build_network(R, poly, rng, style_name, kind="lld"):
     inner = poly.buffer(-max(poly.length / 4 * 0.06, 12))
-    roads = R.roads_in(poly.bounds)
-    roads = roads[roads["function"].isin(NET_FUNCS)]
+    us = R.region == "us"
+    roads = site_roads(R, poly) if us else R.roads_in(poly.bounds)
+    roads = roads[roads["function"].isin(US_NET_FUNCS if us else NET_FUNCS)]
     roads = roads[shapely.intersects(roads.geometry.values, inner)]
     G = nx.Graph()
     for idx, row in roads.iterrows():
@@ -198,9 +279,11 @@ def build_network(R, poly, rng, style_name, kind="lld"):
             T.remove_node(n)
 
     names = sorted({G.edges[e].get("name") or f"_e{i}" for i, e in enumerate(G.edges)})
-    method = {nm: ("OH" if rng.random() < (0.28 if kind == "lld" else 0.2) else "UG") for nm in names}
+    p_oh = (0.45 if kind == "lld" else 0.35) if us else (0.28 if kind == "lld" else 0.2)   # US builds are often aerial
+    method = {nm: ("OH" if rng.random() < p_oh else "UG") for nm in names}
     side = {nm: (1 if rng.random() < 0.5 else -1) for nm in names}
-    ch_spacing = (55, 85) if kind == "lld" else (120, 180)
+    ch_spacing = ((85, 130) if kind == "lld" else (150, 220)) if us else ((55, 85) if kind == "lld" else (120, 180))
+    off_ug, off_oh, pole_gap = ((7.0, 6.2, (44, 56)) if us else (4.5, 3.8, (34, 44)))
 
     elems, routes = [], []
     node_elem = {}
@@ -239,7 +322,7 @@ def build_network(R, poly, rng, style_name, kind="lld"):
         start_e = node_elem.get(a, cab)
         pts_chain = [start_e["xy"]]
         if meth == "UG":
-            off = 4.5 * sd
+            off = off_ug * sd
             ds = []
             dd = rng.uniform(*ch_spacing) * 0.6
             while dd < L - 25:
@@ -257,8 +340,8 @@ def build_network(R, poly, rng, style_name, kind="lld"):
             route = np.vstack([start_e["xy"], path, e["xy"]])
             routes.append(dict(type="UG", coords=route))
         else:
-            off = 3.8 * sd
-            ds = list(np.arange(rng.uniform(15, 30), L - 10, rng.uniform(34, 44)))
+            off = off_oh * sd
+            ds = list(np.arange(rng.uniform(15, 30), L - 10, rng.uniform(*pole_gap)))
             for dk in ds:
                 xy, v = offset_point(ln, dk, off)
                 e = add_elem("POLE", xy, meta=dict(street=d.get("name"), node=None))
@@ -466,8 +549,14 @@ def render_pdf(path, case, R, rng):
     roads = R.roads_in(big.bounds)
     roads = roads[roads.intersects(big)].copy()
     # base map edits: omit a couple of minor non-network links; jitter vertices
-    net_idx = set(case["_net_link_idx"])
-    omit = [i for i in roads.index if i not in net_idx and roads.loc[i, "function"] in ("Local Access Road", "Restricted Local Access Road", "Local Road")]
+    us = R.region == "us"
+    if us:                         # leave out a couple of driveways / private lanes the network doesn't use
+        net = shapely.union_all([LineString(r["coords"]) for r in case["_routes"]]).buffer(25)
+        omit = [i for i in roads.index if roads.loc[i, "function"] in ("Private Road", "Alley")
+                and not roads.loc[i, "geometry"].intersects(net)]
+    else:
+        net_idx = set(case["_net_link_idx"])
+        omit = [i for i in roads.index if i not in net_idx and roads.loc[i, "function"] in ("Local Access Road", "Restricted Local Access Road", "Local Road")]
     rng.shuffle(omit)
     roads = roads.drop(index=omit[:2])
     jit = lambda pts: pts + rng.normal(0, 0.35, pts.shape)
@@ -475,6 +564,23 @@ def render_pdf(path, case, R, rng):
     if kind in ("lld",):
         blds = R.buildings_in(big.bounds)
         blds = blds[blds.intersects(big)]
+        if us:                     # US base maps: right-of-way lines either side of the street
+            c.setStrokeColorRGB(0.55, 0.55, 0.55)
+            c.setLineWidth(0.15 * MM)
+            c.setDash(3 * MM, 1.2 * MM)
+            for g, f in zip(roads.geometry.values, roads["function"].values):
+                if f in ("Private Road", "Alley", "Ramp", "Primary Road"):
+                    continue
+                off = R.half_width.get(f, 4.0) * wscale + 3.5
+                for sgn in (1, -1):
+                    try:
+                        o = g.offset_curve(sgn * off)
+                    except Exception:
+                        continue
+                    for part in getattr(o, "geoms", [o]):
+                        if part.length > 5:
+                            _polyline(c, xf(jit(np.asarray(part.coords)[:, :2])))
+            c.setDash()
         c.setLineWidth(0.12 * MM)
         c.setFillColorRGB(*st["bld_fill"])
         c.setStrokeColorRGB(*st["bld_line"])
@@ -490,7 +596,7 @@ def render_pdf(path, case, R, rng):
             sq = np.array([[-5, -4], [5, -4], [5, 4], [-5, 4]]) @ rot(rng.uniform(0, 3)).T + [cx, cy]
             _polygon(c, xf(sq))
         # road casings: black wide, then white
-        hw = roads["function"].map(HALF_WIDTH).fillna(3.0).values * wscale
+        hw = roads["function"].map(R.half_width).fillna(3.0).values * wscale
         road_pts = [xf(jit(np.asarray(g.coords)[:, :2])) for g in roads.geometry.values]
         for pass_ in (0, 1):
             for pts, h in zip(road_pts, hw):
@@ -515,7 +621,8 @@ def render_pdf(path, case, R, rng):
     else:  # hld: centrelines only, no buildings
         for g, f in zip(roads.geometry.values, roads["function"].values):
             c.setStrokeColorRGB(*st["base_ink"])
-            c.setLineWidth({"A Road": 0.7, "B Road": 0.55, "Minor Road": 0.45}.get(f, 0.32) * MM)
+            c.setLineWidth({"A Road": 0.7, "B Road": 0.55, "Minor Road": 0.45, "Primary Road": 0.8,
+                            "Secondary Road": 0.6}.get(f, 0.32) * MM)
             _polyline(c, xf(jit(np.asarray(g.coords)[:, :2])))
         lab_size = 2.1
         lab_frac = 0.65
@@ -524,6 +631,8 @@ def render_pdf(path, case, R, rng):
     sub = case.get("_label_sub")
     if sub:
         labels = [(sub.get(nm, nm), x, y, a) for nm, x, y, a in labels]
+    if us:
+        labels = [(us_label(nm, rng), x, y, a) for nm, x, y, a in labels]
     for nm, x, y, a in labels:
         text_rot(c, x, y, nm, lab_size / 0.3528, a, rgb=st["base_ink"])
     # ---------------- network ----------------
@@ -562,13 +671,13 @@ def render_pdf(path, case, R, rng):
     c.rect(fx0 * MM, fy0 * MM, (fx1 - fx0) * MM, (fy1 - fy0) * MM, fill=0, stroke=1)
     px0, py0, px1, py1 = PANEL
     c.rect(px0 * MM, py0 * MM, (px1 - px0) * MM, (py1 - py0) * MM, fill=0, stroke=1)
-    draw_legend(c, st, px0, py1, kind)
+    draw_legend(c, st, px0, py1, kind, us=R.region == "us")
     draw_title(c, case, st, xf)
     c.showPage()
     c.save()
 
 
-def draw_legend(c, st, px0, ptop, kind):
+def draw_legend(c, st, px0, ptop, kind, us=False):
     y = ptop - 9
     c.setFillColorRGB(0, 0, 0)
     c.setFont("Helvetica-Bold", 10)
@@ -596,8 +705,12 @@ def draw_legend(c, st, px0, ptop, kind):
         c.drawString((px0 + 18) * MM, (y - 1.0) * MM, st["labels"][t])
         y -= 8
     c.setFont("Helvetica", 6)
-    c.drawString((px0 + 5) * MM, (y - 2) * MM, "Base mapping derived from OS OpenData.")
-    c.drawString((px0 + 5) * MM, (y - 5) * MM, "Contains OS data (c) Crown copyright 2026.")
+    if us:
+        c.drawString((px0 + 5) * MM, (y - 2) * MM, "Base map: US Census TIGER/Line.")
+        c.drawString((px0 + 5) * MM, (y - 5) * MM, "Call 811 before you dig.")
+    else:
+        c.drawString((px0 + 5) * MM, (y - 2) * MM, "Base mapping derived from OS OpenData.")
+        c.drawString((px0 + 5) * MM, (y - 5) * MM, "Contains OS data (c) Crown copyright 2026.")
 
 
 def draw_title(c, case, st, xf):
@@ -624,7 +737,19 @@ def draw_title(c, case, st, xf):
     c.setFont("Helvetica-Bold", 9)
     c.drawCentredString(nlab[0] * MM, (nlab[1] - 1.2) * MM, "N")
     # scale bar (only if scale is meaningful)
-    if case["kind"] != "schematic":
+    if case["kind"] != "schematic" and case.get("us"):
+        sx, sy = px0 + 40, py0 + 108
+        step_ft = 50 if case["scale"] <= 1200 else 100
+        seg = step_ft * 0.3048 * xf.k
+        for i in range(2):
+            c.setFillColorRGB(*((0, 0, 0) if i == 0 else (1, 1, 1)))
+            c.rect((sx + i * seg) * MM, sy * MM, seg * MM, 1.6 * MM, fill=1, stroke=1)
+        c.setFillColorRGB(0, 0, 0)
+        c.setFont("Helvetica", 6.5)
+        for i in range(3):
+            c.drawCentredString((sx + i * seg) * MM, (sy + 2.6) * MM, f"{i * step_ft}")
+        c.drawString((sx + 2 * seg + 2) * MM, (sy + 0.2) * MM, "FEET")
+    elif case["kind"] != "schematic":
         sx, sy = px0 + 40, py0 + 108
         step_m = 25 if case["scale"] <= 1250 else 50
         seg = step_m * xf.k
@@ -637,16 +762,16 @@ def draw_title(c, case, st, xf):
             c.drawCentredString((sx + i * seg) * MM, (sy + 2.6) * MM, f"{i * step_m}")
         c.drawString((sx + 2 * seg + 2) * MM, (sy + 0.2) * MM, "m")
     # title block rows
-    rows = [("CLIENT", st["operator"]), ("PROJECT", case["project"])]
+    rows = [("PREPARED FOR" if case.get("us") else "CLIENT", st["operator"]), ("PROJECT", case["project"])]
     if case["town_on_sheet"]:
         rows.append(("LOCATION", case["town_display"]))
     else:
         rows.append(("AREA", case["area_code"]))
     if case.get("postcode"):
-        rows.append(("SITE", case["postcode"]))
-    rows += [("TITLE", case["title"]), ("DRAWING No", case["drawing_no"])]
+        rows.append(("SITE", ("NJ " if case.get("us") else "") + case["postcode"]))
+    rows += [("TITLE", case["title"]), ("SHEET No" if case.get("us") else "DRAWING No", case["drawing_no"])]
     if case["scale_on_sheet"] and case["kind"] != "schematic":
-        rows.append(("SCALE", f"1:{case['scale']} @ A3"))
+        rows.append(("SCALE", f"1\" = {round(case['scale'] / 12)}'" if case.get("us") else f"1:{case['scale']} @ A3"))
     rows += [("DATE", case["date"]), ("REV", case["rev"])]
     y = py0 + 90
     c.setLineWidth(0.25 * MM)
@@ -764,14 +889,17 @@ def render_dxf(path, case, R, rng):
     Rm = rot(alpha)
     warp = case["_warp"]
 
+    us = R.region == "us"
+    u = 1 / 0.3048 if us else 1.0                 # drawing units per metre (US CAD in feet)
+
     def L(pts, warped=True):
         p = np.atleast_2d(np.asarray(pts, float))
         if warped:
             p = warp(p)
-        return (p - origin) @ Rm.T
+        return (p - origin) @ Rm.T * u
 
     doc = ezdxf.new("R2018", setup=True)
-    doc.header["$INSUNITS"] = 6
+    doc.header["$INSUNITS"] = 2 if us else 6
     msp = doc.modelspace()
     for ln, colr in [("OS_KERB", 8), ("OS_BUILDING", 9), ("OS_ROADNAME", 7), ("FTTP_DUCT", 1), ("FTTP_OH", 5),
                      ("FTTP_NODES", 1), ("FTTP_LABEL", 7), ("TITLE", 7)]:
@@ -779,7 +907,7 @@ def render_dxf(path, case, R, rng):
     # blocks: symbol geometry in metres (prints ~2.5 mm at 1:1250)
     for t, bname in st["blocks"].items():
         blk = doc.blocks.new(name=bname)
-        w, h = [v * 1.25 for v in SYM_MM[t]]
+        w, h = [v * 1.25 * u for v in SYM_MM[t]]
         shape = st["sym"][t][0]
         if shape.startswith("circle"):
             blk.add_circle((0, 0), w / 2)
@@ -792,7 +920,7 @@ def render_dxf(path, case, R, rng):
     big = poly.buffer(30)
     roads = R.roads_in(big.bounds)
     roads = roads[roads.intersects(big)]
-    hw = roads["function"].map(HALF_WIDTH).fillna(3.0).values * case["width_scale"]
+    hw = roads["function"].map(R.half_width).fillna(3.0).values * case["width_scale"]
     jit = lambda pts: pts + rng.normal(0, 0.3, pts.shape)
     warped = [LineString(warp(jit(np.asarray(g.coords)[:, :2]))) for g in roads.geometry.values]
     kerb = shapely.union_all(shapely.buffer(warped, hw, quad_segs=4, cap_style="flat")).intersection(big)
@@ -809,13 +937,18 @@ def render_dxf(path, case, R, rng):
     # street names as TEXT along roads (reuse sheet label placement at 1:1000-ish)
     xf_local = SheetXf(cw=poly.centroid.coords[0], cs=(0, 0), scale=1000, phi=alpha, warp=warp)
     fb = (-1e5, -1e5, 1e5, 1e5)
-    labels, _ = place_street_labels(roads[roads.intersects(poly)], xf_local, (-1e5, -1e5, 1e5, 1e5), rng, size_mm=2.5)
+    lab_roads = roads[roads.intersects(poly)].copy()
+    if us:                         # TIGER pieces run far past the site: label only what is inside it
+        lab_roads["geometry"] = shapely.intersection(lab_roads.geometry.values, poly.buffer(-8))
+        lab_roads = lab_roads[~lab_roads.geometry.is_empty].explode(index_parts=False)
+        lab_roads = lab_roads[lab_roads.geom_type == "LineString"]
+    labels, _ = place_street_labels(lab_roads, xf_local, (-1e5, -1e5, 1e5, 1e5), rng, size_mm=2.5)
     for nm, x, y, a in labels:
         wpt = np.array(poly.centroid.coords[0]) + rot(-alpha) @ np.array([x, y])  # in warped-world metres
-        lp = (wpt - origin) @ Rm.T
+        lp = (wpt - origin) @ Rm.T * u
         if not poly.buffer(10).contains(Point(*wpt)):
             continue
-        t = msp.add_text(nm, height=2.4, rotation=a, dxfattribs={"layer": "OS_ROADNAME"})
+        t = msp.add_text(us_label(nm, rng) if us else nm, height=2.4 * u, rotation=a, dxfattribs={"layer": "OS_ROADNAME"})
         t.set_placement(tuple(lp), align=ezdxf.enums.TextEntityAlignment.MIDDLE_CENTER)
     for r in case["_routes"]:
         msp.add_lwpolyline(L(r["coords"]).tolist(), dxfattribs={"layer": "FTTP_DUCT" if r["type"] == "UG" else "FTTP_OH"})
@@ -823,18 +956,19 @@ def render_dxf(path, case, R, rng):
         lp = L(e["xy"])[0]
         ang = math.degrees(e["ang"] + alpha) if e["type"] == "CAB" else 0.0
         msp.add_blockref(st["blocks"][e["type"]], tuple(lp), dxfattribs={"layer": "FTTP_NODES", "rotation": ang})
-        msp.add_text(e["id"], height=1.6, dxfattribs={"layer": "FTTP_LABEL", "insert": (lp[0] + 2.5, lp[1] + 2.0)})
+        msp.add_text(e["id"], height=1.6 * u, dxfattribs={"layer": "FTTP_LABEL", "insert": (lp[0] + 2.5 * u, lp[1] + 2.0 * u)})
     # title block off to the right of the site
     ext = L(np.array(poly.exterior.coords), warped=False)
-    tx, ty = ext[:, 0].max() + 30, ext[:, 1].max()
+    tx, ty = ext[:, 0].max() + 30 * u, ext[:, 1].max()
     rows = [f"CLIENT: {st['operator']}", f"PROJECT: {case['project']}"]
     rows.append(f"LOCATION: {case['town_display']}" if case["town_on_sheet"] else f"AREA: {case['area_code']}")
-    rows += [f"TITLE: {case['title']}", f"DRAWING No: {case['drawing_no']}", "UNITS: METRES (LOCAL SITE GRID)", f"DATE: {case['date']}"]
+    rows += [f"TITLE: {case['title']}", f"DRAWING No: {case['drawing_no']}",
+             "UNITS: FEET (LOCAL SITE GRID)" if us else "UNITS: METRES (LOCAL SITE GRID)", f"DATE: {case['date']}"]
     for i, s in enumerate(rows):
-        msp.add_text(s, height=3.0, dxfattribs={"layer": "TITLE", "insert": (tx, ty - 6 * i)})
+        msp.add_text(s, height=3.0 * u, dxfattribs={"layer": "TITLE", "insert": (tx, ty - 6 * u * i)})
     doc.saveas(path)
-    # ideal local -> world: w = origin + R(-alpha) L
-    Ri = rot(-alpha)
+    # ideal local -> world: w = origin + R(-alpha) L / u
+    Ri = rot(-alpha) / u
     return np.array([[Ri[0, 0], Ri[0, 1], origin[0]], [Ri[1, 0], Ri[1, 1], origin[1]], [0, 0, 1.0]])
 
 
@@ -912,7 +1046,8 @@ TYPE_LABEL = {("lld", "pdf"): "Vector PDF design", ("lld", "scan"): "Scanned as-
 def make_case(R, spec, out_dir, seed=0):
     cid, kind, render, style, town, town_on, extra = spec
     rng = np.random.default_rng(1000 + cid * 17 + seed)
-    scale = 2500 if kind == "hld" else 1250
+    us = R.region == "us"
+    scale = (2400 if kind == "hld" else 1200) if us else (2500 if kind == "hld" else 1250)
     phi = math.radians(extra.get("rot", 0))
     fw_m = (FRAME[2] - FRAME[0]) * scale / 1000
     fh_m = (FRAME[3] - FRAME[1]) * scale / 1000
@@ -922,26 +1057,37 @@ def make_case(R, spec, out_dir, seed=0):
         lens = (4500, 11000)
     else:
         lens = (1700, 4200)
+    if us:                         # US suburbs have fewer, longer streets per sheet
+        lens = (lens[0] * 0.65, lens[1])
     cx, cy, poly = pick_site(R, town, rng, fw_m, fh_m, phi, *lens)
     elems, routes, G, T, roads = build_network(R, poly, rng, style, kind="hld" if kind == "hld" else "lld")
     warp = make_warp(rng, amp=1.6 if kind != "hld" else 2.5)
     cs = ((FRAME[0] + FRAME[2]) / 2, (FRAME[1] + FRAME[3]) / 2)
     xf = SheetXf((cx, cy), cs, scale, phi, warp)
-    town_disp = R.place_points(norm_name(town))["display"].iloc[0].title().replace("-Upon-", "-upon-")
-    title = {"lld": "Low level design - duct & cable" if render != "scan" else "As-built record", "hld": "High level design - spine",
-             "schematic": "Spine schematic"}[kind]
+    if us:
+        town_disp = R.place_points(place_key(R, town))["display"].iloc[0] + ", NJ"
+        title = {"lld": "FTTH construction - OSP" if render != "scan" else "As-built - OSP", "hld": "Feeder route plan",
+                 "schematic": "Splice schematic"}[kind]
+    else:
+        town_disp = R.place_points(norm_name(town))["display"].iloc[0].title().replace("-Upon-", "-upon-")
+        title = {"lld": "Low level design - duct & cable" if render != "scan" else "As-built record", "hld": "High level design - spine",
+                 "schematic": "Spine schematic"}[kind]
     case = dict(id=cid, kind=kind, render=render, style=style, town=town, town_display=town_disp,
                 town_on_sheet=town_on, scale=scale, scale_on_sheet=not extra.get("no_scale", False),
-                rotation_deg=extra.get("rot", 0), project=f"FTTP build phase {int(rng.integers(1, 5))}",
+                rotation_deg=extra.get("rot", 0), us=us,
+                project=(f"FTTH build - phase {int(rng.integers(1, 5))}" if us else f"FTTP build phase {int(rng.integers(1, 5))}"),
                 area_code=f"{chr(65 + int(rng.integers(0, 6)))}{int(rng.integers(1, 9))}-{int(rng.integers(10, 99))}",
                 drawing_no=f"{['LLD', 'HLD', 'SCH'][['lld', 'hld', 'schematic'].index(kind)]}-{int(rng.integers(1000, 9999))}-{cid:02d}",
-                date=f"{int(rng.integers(1, 28)):02d}/{int(rng.integers(1, 12)):02d}/2026", rev=chr(65 + int(rng.integers(0, 4))),
+                date=(f"{int(rng.integers(1, 12)):02d}/{int(rng.integers(1, 28)):02d}/2026" if us else
+                      f"{int(rng.integers(1, 28)):02d}/{int(rng.integers(1, 12)):02d}/2026"), rev=chr(65 + int(rng.integers(0, 4))),
                 title=title, width_scale=float(rng.uniform(0.92, 1.22)),
                 type_label=("Trap: " + ("fictional street names" if extra["trap"] == "fictional" else "names from another town"))
                 if extra.get("trap") else ("Rotated sheet (vector PDF)" if extra.get("rot") else TYPE_LABEL[(kind, render)]),
                 dxf_rot=math.radians(extra.get("dxf_rot", 0)))
     case.update(_xf=xf, _poly=poly, _elems=elems, _routes=routes, _G=G, _T=T, _warp=warp,
                 _net_link_idx=[G.edges[e]["idx"] for e in G.edges])
+    if us:
+        case["type_label"] = case["type_label"].replace("CAD file (local grid)", "CAD file (feet, local grid)")
     if extra.get("postcode"):
         pk, pxy = R._pc_keys, R._pc_xy
         j = int(np.argmin(np.hypot(pxy[:, 0] - cx, pxy[:, 1] - cy)))
@@ -1020,12 +1166,25 @@ TRAPS = [
 ]
 
 
-def main(out_dir="testset", only=None):
+# New Jersey: US conventions (feet scales, aerial strand, handholes and vaults, MST terminals, State Plane)
+PLAN_US = [
+    (31, "lld", "pdf", "keystone", "MORRISTOWN", True, {}),
+    (32, "lld", "pdf", "libertyfiber", "PRINCETON", False, {}),
+    (33, "lld", "pdf", "gardenstate", "MONTCLAIR", True, {"rot": 30}),
+    (34, "lld", "scan", "keystone", "RED BANK", True, {}),
+    (35, "lld", "scan", "gardenstate", "NEW BRUNSWICK", False, {"postcode": True}),
+    (36, "hld", "pdf", "libertyfiber", "TOMS RIVER", True, {}),
+    (37, "lld", "dxf", "keystone", "WESTFIELD", True, {"dxf_rot": 18}),
+    (38, "lld", "pdf", "gardenstate", "HOBOKEN", True, {}),
+]
+
+
+def main(out_dir="testset", only=None, us=False):
     os.makedirs(out_dir, exist_ok=True)
     gt_dir = os.path.join(out_dir, "_groundtruth")
     os.makedirs(gt_dir, exist_ok=True)
-    R = RefMap(os.path.join(os.path.dirname(__file__), "..", "data", "ref_gb"))
-    for spec in PLAN + TRAPS + NEWREGION:
+    R = RefMap(os.path.join(os.path.dirname(__file__), "..", "data", "ref_us_nj" if us else "ref_gb"))
+    for spec in (PLAN_US if us else PLAN + TRAPS + NEWREGION):
         if only and spec[0] not in only:
             continue
         gt = make_case(R, spec, out_dir)
@@ -1035,5 +1194,6 @@ def main(out_dir="testset", only=None):
 
 
 if __name__ == "__main__":
-    only = [int(a) for a in sys.argv[1:]] or None
-    main(only=only)
+    us = "--us" in sys.argv
+    only = [int(a) for a in sys.argv[1:] if a.isdigit()] or None
+    main(out_dir="testset_us" if us else "testset", only=only, us=us)

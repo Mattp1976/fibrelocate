@@ -13,17 +13,18 @@ from fibrelocate.pipeline import run  # noqa: E402
 from score import score_case  # noqa: E402
 
 
-def main(ids=None, out="out/bench"):
+def main(ids=None, out=os.environ.get("FL_OUT", "out/bench")):
     os.makedirs(out, exist_ok=True)
     t = time.time()
     R = RefMap(os.environ.get("FL_REF", "data/ref_gb"))
+    ts = os.environ.get("FL_TESTSET", "testset")
     load_s = time.time() - t
     rows = []
-    for f in sorted(os.listdir("testset/_groundtruth")):
-        gt = json.load(open(os.path.join("testset/_groundtruth", f)))
+    for f in sorted(os.listdir(os.path.join(ts, "_groundtruth"))):
+        gt = json.load(open(os.path.join(ts, "_groundtruth", f)))
         if ids and gt["id"] not in ids:
             continue
-        res, ir = run(os.path.join("testset", gt["file"]), R, out)
+        res, ir = run(os.path.join(ts, gt["file"]), R, out)
         sc = score_case(gt, res)
         sc["log"] = res["log"]
         sc["notes"] = res.get("notes", [])

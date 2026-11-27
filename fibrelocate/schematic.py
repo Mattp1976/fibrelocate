@@ -19,6 +19,7 @@ from scipy.sparse.csgraph import minimum_spanning_tree
 from scipy.spatial.distance import cdist
 
 from . import locate
+from .refmap import has_name
 
 OS_RE = re.compile(r"o\s*/\s*s\.?\s*(\d+)\s*[a-z]?\s+(.+)", re.I)
 JCT_RE = re.compile(r"j(?:n|un)?ct(?:ion)?\.?\s+(?:of\s+)?(.+?)\s*/\s*(.+)", re.I)
@@ -94,7 +95,7 @@ def place(R, ir, log, hints=None):
 
     def line_of(nm):
         b = R.S_b[chosen[nm]]
-        sel = area[(area["name"] == nm)]
+        sel = area[has_name(area, [nm])]
         sel = sel[shapely.intersects(sel.geometry.values, box(b[0] - 5, b[1] - 5, b[2] + 5, b[3] + 5))]
         if len(sel) == 0:
             return None
@@ -129,6 +130,10 @@ def place(R, ir, log, hints=None):
             p = ln.interpolate(d)
             pos[i] = np.array([p.x, p.y])
 
+    if R.region == "us":
+        # UK frontage interpolation (house number x ~9 m) does not hold for US address ranges; US schematics
+        # are placed at junctions only until TIGER address ranges are wired in
+        streets_os, orient = {}, {}
     for nm in streets_os:
         place_street(nm, 0)
 

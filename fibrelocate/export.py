@@ -1,11 +1,17 @@
-"""Exports: GeoJSON, GeoPackage, Shapefile (zip), KML, CSV, DXF (British National Grid), and the
-georeferenced drawing itself (PNG + world file + .prj, north-up in British National Grid)."""
+"""Exports: GeoJSON, GeoPackage, Shapefile (zip), KML, CSV, DXF, and the georeferenced drawing itself
+(PNG + world file + .prj, north-up).
+
+Coordinates follow the drawing's region: British National Grid (metres) in the UK; in the US the
+state's State Plane grid (New Jersey: EPSG:3424, US survey feet). GeoJSON and KML are always WGS84.
+A FeatureCollection carries its region and coordinate systems in its properties (see
+pipeline.to_geojson), so edited features export correctly."""
 from __future__ import annotations
 
 import csv
 import io
 import json
 import os
+import re
 import tempfile
 import zipfile
 from xml.sax.saxutils import escape
@@ -13,26 +19,40 @@ from xml.sax.saxutils import escape
 import numpy as np
 import geopandas as gpd
 from shapely.geometry import shape
-from pyproj import Transformer
 
-BNG_WKT = ('PROJCS["OSGB 1936 / British National Grid",GEOGCS["OSGB 1936",DATUM["OSGB_1936",SPHEROID["Airy 1830",'
-           '6377563.396,299.3249646]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],'
-           'PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",49],PARAMETER["central_meridian",-2],'
-           'PARAMETER["scale_factor",0.9996012717],PARAMETER["false_easting",400000],PARAMETER["false_northing",-100000],'
-           'UNIT["metre",1]]')
+from .regions import TYPE_NAMES, transformer, crs_wkt_esri, affine_between
+
+GB_INFO = dict(region="gb", crs="EPSG:27700", export_crs="EPSG:27700", export_units="m",
+               export_name="British National Grid", coord_cols=["easting", "northing"])
 KML_COL = {"CAB": "ff7b2cbf", "CH": "ff2828d6", "POLE": "ffd84e1d", "SC": "ffd326c0", "DP": "ff3d8015",
            "UG": "ff0c58ea", "OH": "ffeb6325"}
-TYPE_NAME = {"CAB": "Cabinet", "CH": "Chamber", "POLE": "Pole", "SC": "Splice closure", "DP": "Distribution point",
-             "UG": "Underground route", "OH": "Overhead route"}
+TYPE_NAME = TYPE_NAMES["gb"]                      # kept for callers that predate regions
+
+
+def info(fc) -> dict:
+    p = (fc or {}).get("properties") or {}
+    d = dict(GB_INFO)
+    d.update({k: p[k] for k in GB_INFO if p.get(k)})
+    return d
+
+
+def type_name(t, region="gb"):
+    return TYPE_NAMES.get(region, TYPE_NAMES["gb"]).get(t, t or "")
+
+
+def _layer(name):
+    return "FL_" + re.sub(r"[^A-Z0-9]+", "_", name.upper()).strip("_")
 
 
 def _frames(fc):
+    inf = info(fc)
     pts, lines = [], []
     for f in fc.get("features", []):
         if f.get("properties", {}).get("deleted"):
             continue
         g = f["geometry"]
         (pts if g["type"] == "Point" else lines).append(f)
+
     def gdf(feats):
         if not feats:
             return None
@@ -41,9 +61,10 @@ def _frames(fc):
             for k, v in list(p.items()):
                 if isinstance(v, (list, dict)):
                     p[k] = json.dumps(v)
-        g = gpd.GeoDataFrame(props, geometry=[shape(f["geometry"]) for f in feats], crs="EPSG:4326").to_crs("EPSG:27700")
+        g = gpd.GeoDataFrame(props, geometry=[shape(f["geometry"]) for f in feats], crs="EPSG:4326").to_crs(inf["export_crs"])
         if g.geom_type.iloc[0] == "Point":
-            g["easting"], g["northing"] = g.geometry.x.round(2), g.geometry.y.round(2)
+            c0, c1 = inf["coord_cols"]
+            g[c0], g[c1] = g.geometry.x.round(2), g.geometry.y.round(2)
         return g
     return gdf(pts), gdf(lines)
 
@@ -79,27 +100,28 @@ def to_shp_zip(fc, stem="fibrelocate"):
         return buf.getvalue(), "application/zip", "zip"
 
 
-_BNG = Transformer.from_crs("EPSG:4326", "EPSG:27700", always_xy=True)
-
-
 def to_csv(fc):
-    """Points with WGS84 and British National Grid coordinates (recomputed, so edits are reflected)."""
+    """Points with WGS84 and grid coordinates (recomputed, so reviewer edits are reflected)."""
+    inf = info(fc)
+    tf = transformer("EPSG:4326", inf["export_crs"])
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["type", "type_name", "id", "band", "confidence", "verified", "moved_by_reviewer", "longitude", "latitude",
-                "easting", "northing"])
+                *inf["coord_cols"]])
     for f in fc.get("features", []):
         p = f["properties"]
         if f["geometry"]["type"] != "Point" or p.get("deleted"):
             continue
         lon, lat = f["geometry"]["coordinates"]
-        e, n = _BNG.transform(lon, lat)
-        w.writerow([p.get("type"), TYPE_NAME.get(p.get("type"), ""), p.get("id") or "", p.get("band"), p.get("confidence"),
-                    "yes" if p.get("verified") else "", "yes" if p.get("moved") else "", lon, lat, round(e, 2), round(n, 2)])
+        e, n = tf.transform(lon, lat)
+        w.writerow([p.get("type"), type_name(p.get("type"), inf["region"]), p.get("id") or "", p.get("band"),
+                    p.get("confidence"), "yes" if p.get("verified") else "", "yes" if p.get("moved") else "", lon, lat,
+                    round(e, 2), round(n, 2)])
     return buf.getvalue().encode(), "text/csv", "csv"
 
 
 def to_kml(fc, title="FibreLocate"):
+    reg = info(fc)["region"]
     out = ['<?xml version="1.0" encoding="UTF-8"?>', '<kml xmlns="http://www.opengis.net/kml/2.2"><Document>',
            f"<name>{escape(title)}</name>"]
     for t, c in KML_COL.items():
@@ -111,61 +133,75 @@ def to_kml(fc, title="FibreLocate"):
         if p.get("deleted"):
             continue
         g = f["geometry"]
-        name = escape(str(p.get("id") or TYPE_NAME.get(p.get("type"), p.get("type", ""))))
-        desc = escape(f"{TYPE_NAME.get(p.get('type'), p.get('type'))}; confidence {p.get('band', '')}")
+        tn = type_name(p.get("type"), reg)
+        name = escape(str(p.get("id") or tn))
+        desc = escape(f"{tn}; confidence {p.get('band', '')}")
         if g["type"] == "Point":
             lon, lat = g["coordinates"]
             out.append(f'<Placemark><name>{name}</name><description>{desc}</description><styleUrl>#{p.get("type")}</styleUrl>'
                        f"<Point><coordinates>{lon},{lat},0</coordinates></Point></Placemark>")
         else:
             cs = " ".join(f"{x},{y},0" for x, y in g["coordinates"])
-            out.append(f'<Placemark><name>{escape(TYPE_NAME.get(p.get("type"), "Route"))}</name><styleUrl>#{p.get("type")}</styleUrl>'
+            out.append(f'<Placemark><name>{escape(tn or "Route")}</name><styleUrl>#{p.get("type")}</styleUrl>'
                        f"<LineString><tessellate>1</tessellate><coordinates>{cs}</coordinates></LineString></Placemark>")
     out.append("</Document></kml>")
     return "\n".join(out).encode(), "application/vnd.google-earth.kml+xml", "kml"
 
 
 def to_dxf(fc):
-    """CAD hand-off in real-world coordinates (British National Grid, metres)."""
+    """CAD hand-off in real-world grid coordinates (BNG metres, or State Plane US survey feet)."""
     import ezdxf
+    inf = info(fc)
+    reg = inf["region"]
+    feet = inf["export_units"] in ("ftUS", "ft")
     p, l = _frames(fc)
     doc = ezdxf.new("R2018", setup=True)
-    doc.header["$INSUNITS"] = 6
+    doc.header["$INSUNITS"] = (21 if inf["export_units"] == "ftUS" else 2) if feet else 6
     msp = doc.modelspace()
+    k = 3.28 if feet else 1.0                     # symbol and text sizes in drawing units
     cols = {"CAB": 6, "CH": 1, "POLE": 5, "SC": 6, "DP": 3, "UG": 1, "OH": 5}
     for t, c in cols.items():
-        doc.layers.add(f"FL_{TYPE_NAME[t].upper().replace(' ', '_')}", color=c)
+        doc.layers.add(_layer(type_name(t, reg)), color=c)
     if p is not None:
         for _, r in p.iterrows():
-            lay = f"FL_{TYPE_NAME.get(r['type'], 'Other').upper().replace(' ', '_')}"
-            msp.add_circle((r.geometry.x, r.geometry.y), 1.0, dxfattribs={"layer": lay})
+            lay = _layer(type_name(r["type"], reg) or "Other")
+            msp.add_circle((r.geometry.x, r.geometry.y), 1.0 * k, dxfattribs={"layer": lay})
             if r.get("id"):
-                msp.add_text(str(r["id"]), height=1.2, dxfattribs={"layer": lay, "insert": (r.geometry.x + 1.5, r.geometry.y + 1.0)})
+                msp.add_text(str(r["id"]), height=1.2 * k,
+                             dxfattribs={"layer": lay, "insert": (r.geometry.x + 1.5 * k, r.geometry.y + 1.0 * k)})
     if l is not None:
         for _, r in l.iterrows():
-            lay = f"FL_{TYPE_NAME.get(r['type'], 'Route').upper().replace(' ', '_')}"
+            lay = _layer(type_name(r["type"], reg) or "Route")
             msp.add_lwpolyline(list(r.geometry.coords), dxfattribs={"layer": lay})
     s = io.StringIO()
     doc.write(s)
     return s.getvalue().encode(), "image/vnd.dxf", "dxf"
 
 
-def georef_image(img_rgb, H_px_to_bng, quad_px=None, max_px=3000, res_m=None):
-    """Warp the drawing into a north-up British National Grid raster. Returns (png_bytes, world_file_text)."""
+def _quad_world(H, quad):
+    q = np.c_[quad, np.ones(len(quad))] @ np.asarray(H).T
+    return q[:, :2] / q[:, 2:3]
+
+
+def georef_image(img_rgb, H_px_to_world, quad_px=None, max_px=3000, res_m=None, crs="EPSG:27700", export_crs=None):
+    """Warp the drawing into a north-up raster in the export grid. Returns (png_bytes, world_file_text, bounds)."""
     import cv2
     h, w = img_rgb.shape[:2]
     quad = np.array(quad_px if quad_px is not None else [[0, 0], [w, 0], [w, h], [0, h]], float)
-    q = np.c_[quad, np.ones(len(quad))] @ np.asarray(H_px_to_bng).T
-    q = q[:, :2] / q[:, 2:3]
+    H = np.asarray(H_px_to_world, float)
+    if export_crs and export_crs != crs:          # same projection family over a sheet: an affine is exact to < 1 mm
+        qw = _quad_world(H, quad)
+        H = affine_between(crs, export_crs, (*qw.min(0), *qw.max(0))) @ H
+    q = _quad_world(H, quad)
     x0, y0 = q.min(0)
     x1, y1 = q.max(0)
     if res_m is None:
         side_px = np.hypot(*(quad[1] - quad[0]))
         res_m = max(np.hypot(*(q[1] - q[0])) / max(side_px, 1), (x1 - x0) / max_px, (y1 - y0) / max_px)
     W, Hh = int(np.ceil((x1 - x0) / res_m)), int(np.ceil((y1 - y0) / res_m))
-    # output pixel -> BNG -> source pixel (inverse homography), then remap
+    # output pixel -> grid -> source pixel (inverse homography), then remap
     A = np.array([[res_m, 0, x0], [0, -res_m, y1], [0, 0, 1.0]])
-    M = np.linalg.inv(np.asarray(H_px_to_bng)) @ A
+    M = np.linalg.inv(H) @ A
     warped = cv2.warpPerspective(img_rgb, M, (W, Hh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                                  borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
     mask = np.zeros((Hh, W), np.uint8)
@@ -177,31 +213,30 @@ def georef_image(img_rgb, H_px_to_bng, quad_px=None, max_px=3000, res_m=None):
     return png.tobytes(), world, (x0, y0, x1, y1)
 
 
-def georef_image_zip(img_rgb, H_px_to_bng, quad_px=None, stem="drawing"):
-    png, world, _ = georef_image(img_rgb, H_px_to_bng, quad_px)
+def georef_image_zip(img_rgb, H_px_to_world, quad_px=None, stem="drawing", crs="EPSG:27700", export_crs=None,
+                     export_name="British National Grid"):
+    xcrs = export_crs or crs
+    png, world, _ = georef_image(img_rgb, H_px_to_world, quad_px, crs=crs, export_crs=xcrs)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr(f"{stem}.png", png)
         z.writestr(f"{stem}.pgw", world)
-        z.writestr(f"{stem}.prj", BNG_WKT)
-        z.writestr("README.txt", "Georeferenced drawing in British National Grid (EPSG:27700).\n"
+        z.writestr(f"{stem}.prj", crs_wkt_esri(xcrs))
+        z.writestr("README.txt", f"Georeferenced drawing in {export_name} ({xcrs}).\n"
                                  "Open the .png in QGIS / ArcGIS; the .pgw world file and .prj place it.\n")
     return buf.getvalue(), "application/zip", "zip"
 
 
-def map_overlay(img_rgb, H_px_to_bng, quad_px=None, max_px=2400):
+def map_overlay(img_rgb, H_px_to_world, quad_px=None, max_px=2400, crs="EPSG:27700"):
     """Drawing warped into Web Mercator for a Leaflet image overlay. Returns (png_bytes, [[s, w], [n, e]])."""
     import cv2
-    to3857 = Transformer.from_crs("EPSG:27700", "EPSG:3857", always_xy=True)
-    to4326 = Transformer.from_crs("EPSG:3857", "EPSG:4326", always_xy=True)
-    from3857 = Transformer.from_crs("EPSG:3857", "EPSG:27700", always_xy=True)
+    to3857 = transformer(crs, "EPSG:3857")
+    to4326 = transformer("EPSG:3857", "EPSG:4326")
+    from3857 = transformer("EPSG:3857", crs)
     h, w = img_rgb.shape[:2]
     quad = np.array(quad_px if quad_px is not None else [[0, 0], [w, 0], [w, h], [0, h]], float)
-    Hm = np.asarray(H_px_to_bng)
-    def px2bng(p):
-        q = np.c_[p, np.ones(len(p))] @ Hm.T
-        return q[:, :2] / q[:, 2:3]
-    qb = px2bng(quad)
+    Hm = np.asarray(H_px_to_world)
+    qb = _quad_world(Hm, quad)
     mx, my = to3857.transform(qb[:, 0], qb[:, 1])
     X0, X1, Y0, Y1 = min(mx), max(mx), min(my), max(my)
     scale = max((X1 - X0), (Y1 - Y0)) / max_px

@@ -1,9 +1,17 @@
 # FibreLocate
 
-FibreLocate takes a fibre network design drawing that carries no GIS data. It works out where the drawing sits on the Ordnance Survey map, finds the network kit and cable routes, and lets a reviewer check and correct the result on a map. The reviewed network then exports to GIS or CAD.
+FibreLocate takes a fibre network design drawing that carries no GIS data. It works out where the drawing sits on the map, finds the network kit and cable routes, and lets a reviewer check and correct the result on a map. The reviewed network then exports to GIS or CAD.
 
 - **Inputs:** vector PDF (including multi-page design packs), scanned JPG/PNG/TIF, CAD DXF (local site grids), and schematics.
-- **Coverage:** all of Great Britain, using OS Open Roads, OS Open Names and OS VectorMap District (open data, Open Government Licence).
+- **Coverage, switchable in the app (UK / US):**
+  - **UK:** all of Great Britain, using OS Open Roads, OS Open Names and OS VectorMap District (open data, Open Government Licence).
+  - **US:** New Jersey, using Census TIGER/Line 2024 roads, feature names, places and ZIP codes (public domain). Other states use the same builder: add them to `STATES` in `fibrelocate/build_us.py`.
+- **US drawing conventions:**
+  - engineering scales in feet (`1" = 100'`)
+  - CAD in feet
+  - USPS street abbreviations and numbered routes ("RT 24", "NJ-24", "CR 513", "US 202", "Route 202")
+  - US kit names: handhole, vault, FDH, MST, pedestal, aerial strand, directional bore
+  - exports in NJ State Plane, US survey feet (EPSG:3424)
 - **No model APIs:** nothing calls an AI model API, and drawings stay on the server that runs the app.
 
 ## The app
@@ -12,7 +20,7 @@ FibreLocate takes a fibre network design drawing that carries no GIS data. It wo
 uvicorn app.main:app --port 8000          # then open http://localhost:8000
 ```
 
-1. **Upload** drawings, or drop them anywhere on the page. Multi-page PDFs become one job per sheet. A town or postcode hint is optional.
+1. **Pick the region** (UK or US) in the header, then **upload** drawings, or drop them anywhere on the page. Multi-page PDFs become one job per sheet. A town, postcode or ZIP code hint is optional.
 2. **Review** each drawing on the map.
    - The drawing is overlaid on the street map. Use the opacity slider to check alignment.
    - Detected kit (cabinets, chambers, poles, splice closures, distribution points) and cable routes are coloured by type.
@@ -26,12 +34,18 @@ uvicorn app.main:app --port 8000          # then open http://localhost:8000
    - re-run with a town, village or postcode hint, or
    - use "Fix position by hand": click 2 to 4 matching points on the sheet and the map. The pipeline then snaps the drawing to the roads.
 5. **Export** the reviewed network, edits included.
-   - Formats: GeoJSON, GeoPackage, Shapefile, KML (Google Earth), CSV, DXF in British National Grid, and a georeferenced image of the drawing (PNG + world file + .prj).
+   - Formats: GeoJSON, GeoPackage, Shapefile, KML (Google Earth), CSV, DXF, and a georeferenced image of the drawing (PNG + world file + .prj).
+   - Grid coordinates: British National Grid (metres) for UK drawings; NJ State Plane (US survey feet) for US drawings.
    - "Export all" puts every located drawing in one GeoPackage.
 
 ### First start
 
-If `FL_DATA/ref_gb` doesn't exist, the app downloads the OS open data and builds the national reference (about 10 minutes and 1 GB of disk). Progress shows in the header. Building outlines for each 100 km square are fetched the first time a drawing lands there, which takes about 10–20 seconds once per square.
+Missing reference stores are downloaded and built on first start. Stores that already exist load first, so one region is usable while the other builds.
+
+- **UK** (`FL_DATA/ref_gb`): about 10 minutes and 1 GB of disk. Building outlines for each 100 km square are fetched the first time a drawing lands there, which takes about 10–20 seconds once per square.
+- **New Jersey** (`FL_DATA/ref_us_nj`): about 1 minute and 75 MB, from census.gov.
+
+Progress shows in the header.
 
 ### Configuration
 
@@ -87,7 +101,8 @@ python -m fibrelocate.pipeline drawing.pdf --hint "Rugby" --out out/
    - The legend on the sheet teaches the pipeline that operator's symbols, colours and dash styles. Kit is found by template matching, with a scale probe for sheets drawn at a different size.
    - Routes are traced by hue and dash pattern. CAD files use block and layer names instead.
 2. **Find the place** (`locate.py`)
-   - Street labels are matched against 833,350 named streets across Great Britain. "High Street" alone occurs 2,481 times, so the pipeline resolves names by co-occurrence: the area where all the sheet's streets sit together wins.
+   - Street labels are matched against 833,350 named streets across Great Britain, or 130,604 in New Jersey. "High Street" alone occurs 2,481 times in GB, and "Main Street" 157 times in New Jersey. The pipeline therefore resolves names by co-occurrence: the area where all the sheet's streets sit together wins.
+   - US names are normalised the same way on both sides. "N Main St" becomes NORTH MAIN STREET. Every numbered-route spelling becomes one name: "State Rte 24", "RT 24" and "NJ-24" all become ROUTE 24. Each road also carries its TIGER alternate names, so a label written either way matches.
    - Towns and postcodes in the title block (1.74 million postcodes) only boost areas the streets agree with. Drawing vocabulary (CLIENT, SCALE, TITLE, Chamber) is excluded, because those words match real place names: Clent, Scales, Titley, Camber.
    - A Hough vote on label positions and angles gives scale, rotation and offset.
 3. **Lock to the roads**
@@ -98,6 +113,20 @@ python -m fibrelocate.pipeline drawing.pdf --hint "Rugby" --out out/
 ## Tests
 
 `testset/` holds 20 synthetic drawings over real OS geography in four fictional operator styles. True coordinates are kept in `_groundtruth/`, which the pipeline never sees. `python bench/run_benchmark.py` scores them.
+
+`testset_us/` holds 8 New Jersey drawings in three fictional US operator styles, generated with `python gen/generate.py --us`:
+
+- feet scales and US legends
+- aerial strand on poles, handholes and vaults
+- a scan, a ZIP-code-only sheet, a rotated sheet, a high-level design and a CAD file in feet
+
+Score them with `FL_REF=data/ref_us_nj FL_TESTSET=testset_us python bench/run_benchmark.py`. Latest US results:
+
+- **Located:** 8 of 8.
+- **Whole-sheet error:** median about 1.0 m. Range 0.3–1.6 m, except a sparse Princeton sheet of near-parallel streets at 3.6 m.
+- **Kit:** 156 of 157 items found, with no false detections.
+- **Item accuracy:** median position error 1.1 m; 80% of items within 3 m. Most of the rest are on the Princeton sheet and the 1" = 200' high-level design.
+- **Time:** mean 17 s per sheet, slowest 28 s.
 
 Latest results, with the national reference:
 
@@ -112,7 +141,9 @@ Latest results, with the national reference:
 
 ## Honest limits
 
-- The test drawings are synthetic. Their base mapping derives from the same OS data as the reference, so real drawings on OS MasterMap will fit less tightly. Expect 1–3 m.
+- The test drawings are synthetic. Their base mapping derives from the same OS or TIGER data as the reference, so real drawings will fit less tightly: on OS MasterMap, or on US county parcel and planimetric base maps. Expect 1–3 m. TIGER centrelines are themselves only good to a few metres in places.
+- US coverage is New Jersey only so far. The US reference has roads but no building outlines.
+- US schematics are placed at junctions only; TIGER address ranges are not used yet.
 - The pipeline needs readable street names, or a reviewer's 2–4 clicks. Matching on road shape alone is not built yet.
 - Kit detection needs a legend on the sheet, or block names in CAD.
 - Greyscale scans: kit is found, but cable routes are not traced.
@@ -120,4 +151,4 @@ Latest results, with the national reference:
 - DWG must be saved as DXF first.
 - Jobs run one at a time, at about 20–40 s per sheet.
 
-Reference mapping contains OS data © Crown copyright and database right 2026.
+Reference mapping contains OS data © Crown copyright and database right 2026. US reference mapping: US Census Bureau TIGER/Line 2024 (public domain).

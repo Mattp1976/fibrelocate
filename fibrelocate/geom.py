@@ -22,8 +22,8 @@ def decompose_similarity(H):
     return s, psi, H[:2, 2].copy()
 
 
-def fit_similarity(src, dst, w=None):
-    """Weighted Umeyama: dst ~ s R src + t (no reflection)."""
+def fit_similarity(src, dst, w=None, scale=None):
+    """Weighted Umeyama: dst ~ s R src + t (no reflection). With `scale`, s is held fixed (rigid fit)."""
     src, dst = np.asarray(src, float), np.asarray(dst, float)
     w = np.ones(len(src)) if w is None else np.asarray(w, float)
     W = w.sum()
@@ -37,7 +37,7 @@ def fit_similarity(src, dst, w=None):
         D[1, 1] = -1
     Rm = U @ D @ Vt
     var_s = (w * (xs ** 2).sum(1)).sum() / W
-    s = np.trace(np.diag(S) @ D) / max(var_s, 1e-12)
+    s = np.trace(np.diag(S) @ D) / max(var_s, 1e-12) if scale is None else float(scale)
     t = mu_d - s * Rm @ mu_s
     H = np.eye(3)
     H[:2, :2] = s * Rm

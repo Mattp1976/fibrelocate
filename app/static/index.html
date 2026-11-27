@@ -25,6 +25,11 @@ button{cursor:pointer}
 header{display:flex;align-items:center;gap:14px;padding:10px 16px;background:var(--ink);color:#fff;flex-wrap:wrap}
 header h1{font-size:22px;margin:0;font-weight:700;letter-spacing:-.01em}
 .health{font-size:14px;color:#c9cdd2}
+.reg{display:inline-flex;border:1px solid #4b5157;border-radius:7px;overflow:hidden}
+.regbtn{height:34px;min-width:52px;padding:0 12px;border:0;background:transparent;color:#c9cdd2;font:600 15px "Barlow Semi Condensed",Barlow,sans-serif;letter-spacing:.02em}
+.regbtn+.regbtn{border-left:1px solid #4b5157}
+.regbtn[aria-pressed=true]{background:var(--acc);color:#fff}
+.regbtn:focus-visible{outline:3px solid #f59e0b;outline-offset:-3px}
 .health b{color:#fff;font-weight:600}
 .grow{flex:1}
 .upl{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -107,6 +112,7 @@ pre.log{white-space:pre-wrap;font-size:12px;background:var(--field);padding:8px;
 <body>
 <header>
 <h1>FibreLocate</h1>
+<div class="reg" role="group" aria-label="Map region"><button class="regbtn" data-r="gb" type="button" aria-pressed="true" title="United Kingdom: Ordnance Survey map">UK</button><button class="regbtn" data-r="us" type="button" aria-pressed="false" title="United States: Census street map (New Jersey)">US</button></div>
 <span class="health" id="health">Connecting…</span>
 <span class="grow"></span>
 <div class="upl">
@@ -133,7 +139,7 @@ pre.log{white-space:pre-wrap;font-size:12px;background:var(--field);padding:8px;
 <div class="sheetwrap" id="sheetwrap" hidden><div class="sheetbar"><button class="btn sm" id="zin" type="button" aria-label="Zoom in">+</button><button class="btn sm" id="zout" type="button" aria-label="Zoom out">−</button></div><div class="sheet" id="sheet"><img id="sheetimg" alt="Drawing sheet"><svg id="sheetsvg"></svg></div></div>
 </div>
 <div class="empty" id="empty">
-<div class="drop"><div class="big">Drop fibre drawings here</div><p>PDF (including multi-page design packs), scanned JPG / PNG / TIF, or CAD DXF. No coordinates needed: FibreLocate reads the street names, finds the place on the Ordnance Survey map, and locks the drawing to the roads.</p><button class="btn pri" type="button" onclick="document.getElementById('file').click()">Choose files</button></div>
+<div class="drop"><div class="big" id="droptitle">Drop fibre drawings here</div><p id="droptext">PDF (including multi-page design packs), scanned JPG / PNG / TIF, or CAD DXF. No coordinates needed: FibreLocate reads the street names, finds the place on the Ordnance Survey map, and locks the drawing to the roads.</p><button class="btn pri" type="button" onclick="document.getElementById('file').click()">Choose files</button></div>
 </div>
 </section>
 <section class="detail" id="detail"><div class="pad note">Select a drawing to review it.</div></section>
@@ -142,36 +148,63 @@ pre.log{white-space:pre-wrap;font-size:12px;background:var(--field);padding:8px;
 <script>
 {
 const COL={CAB:'#7b2cbf',CH:'#d62828',POLE:'#1d4ed8',SC:'#c026d3',DP:'#15803d'};
-const NAME={CAB:'Cabinet',CH:'Chamber',POLE:'Pole',SC:'Splice closure',DP:'Distribution point',UG:'Underground route',OH:'Overhead route'};
+let NAME={CAB:'Cabinet',CH:'Chamber',POLE:'Pole',SC:'Splice closure',DP:'Distribution point',UG:'Underground route',OH:'Overhead route'};
+let REG={},allJobs=[],region=(()=>{try{return localStorage.getItem('fl_region')||'gb'}catch(e){return 'gb'}})();
+const US=()=>region==='us';
 const BANDCOL={High:'#0f766e',Medium:'#b45309',Low:'#9ca3af',Unverified:'#b42318',Added:'#14161a'};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const $=id=>document.getElementById(id);
 let jobs=[],sel=null,cur=null,view='map',dirty=false,saveT=null,manual=null,addMode=false,selFid=null,zoom=1;
 const filt={types:new Set(Object.keys(COL)),bands:new Set(['High','Medium','Low','Unverified','Added'])};
 // ---------- map ----------
-const map=L.map('map',{zoomControl:true,preferCanvas:false}).setView([52.6,-1.5],7);
-map.attributionControl.addAttribution('Positions: contains OS data © Crown copyright and database right 2026');
+const map=L.map('map',{zoomControl:true,preferCanvas:false}).setView(region==='us'?[40.15,-74.6]:[52.6,-1.5],region==='us'?8:7);
+let curAttr='';
 const osm=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:20,maxNativeZoom:19,attribution:'© OpenStreetMap contributors'}).addTo(map);
 const light=L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{maxZoom:20,attribution:'© OpenStreetMap contributors © CARTO'});
 L.control.layers({'OpenStreetMap':osm,'Light':light},{}, {position:'topright'}).addTo(map);
-L.control.scale({imperial:false}).addTo(map);
+let scaleCtl=L.control.scale({imperial:region==='us'}).addTo(map);
 let overlay=null,kitLayer=L.layerGroup().addTo(map),routeLayer=L.layerGroup().addTo(map),cpLayer=L.layerGroup().addTo(map);
 const markers=new Map();
 // ---------- health ----------
+let healthT=null;
 async function health(){
- try{const h=await (await fetch('/api/health')).json();
-  if(h.ready){$('health').innerHTML='<b>Ready</b> · national reference map: '+h.reference.streets.toLocaleString()+' streets, '+h.reference.postcodes.toLocaleString()+' postcodes'+(h.queued?' · '+h.queued+' queued':'');$('upbtn').disabled=false}
-  else if(h.error){$('health').innerHTML='<b>Startup problem:</b> '+esc(h.error)}
-  else{$('health').innerHTML='<span class="spin"></span><b>Preparing the national map</b> (one-off): '+esc((h.boot.slice(-1)[0]||'').slice(9));$('upbtn').disabled=true;setTimeout(health,4000)}
- }catch(e){$('health').textContent='Server not reachable';setTimeout(health,5000)}
+ clearTimeout(healthT);
+ try{const h=await (await fetch('/api/health')).json();const r=(h.regions||{})[region]||{};const g=REG[region]||{};
+  if(r.ready){$('health').innerHTML='<b>Ready</b> · '+esc(g.coverage||'')+' map: '+r.reference.streets.toLocaleString()+' streets, '+r.reference.postcodes.toLocaleString()+' '+(US()?'ZIP codes':'postcodes')+(h.queued?' · '+h.queued+' queued':'');$('upbtn').disabled=false}
+  else if(r.error){$('health').innerHTML='<b>Map unavailable:</b> '+esc(r.error);$('upbtn').disabled=true}
+  else{$('health').innerHTML='<span class="spin"></span><b>Preparing the '+esc(g.coverage||'')+' map</b> (one-off): '+esc((h.boot.slice(-1)[0]||'').slice(9));$('upbtn').disabled=true;healthT=setTimeout(health,4000)}
+ }catch(e){$('health').textContent='Server not reachable';healthT=setTimeout(health,5000)}
 }
+// ---------- region (UK / US) ----------
+function applyRegion(recentre){
+ const g=REG[region];if(!g)return;
+ NAME=Object.assign({},g.type_names);
+ for(const b of document.querySelectorAll('.regbtn'))b.setAttribute('aria-pressed',String(b.dataset.r===region));
+ $('hint').placeholder=US()?'Town or ZIP code (optional)':'Town or postcode (optional)';
+ $('hint').setAttribute('aria-label',US()?'Town or ZIP code hint':'Town or postcode hint');
+ if(curAttr)map.attributionControl.removeAttribution(curAttr);curAttr='Positions: '+esc(g.attribution.replace('(c)','©'));map.attributionControl.addAttribution(curAttr);
+ map.removeControl(scaleCtl);scaleCtl=L.control.scale({imperial:US()}).addTo(map);
+ $('droptitle').textContent=US()?'Drop fiber drawings here':'Drop fibre drawings here';
+ $('droptext').textContent='PDF (including multi-page design packs), scanned JPG / PNG / TIF, or CAD DXF. No coordinates needed: FibreLocate reads the street names, finds the place on the '+(US()?'US Census street map ('+g.coverage+')':'Ordnance Survey map')+', and locks the drawing to the roads.';
+ if(recentre)map.setView([g.view.lat,g.view.lng],g.view.zoom);
+}
+async function switchRegion(k,keepSel){
+ if(!REG[k]||k===region&&!keepSel)return;
+ if(dirty)await save();
+ region=k;try{localStorage.setItem('fl_region',k)}catch(e){}
+ if(!keepSel){sel=null;cur=null;kitLayer.clearLayers();routeLayer.clearLayers();cpLayer.clearLayers();if(overlay){map.removeLayer(overlay);overlay=null}
+  $('detail').innerHTML='<div class="pad note">Select a drawing to review it.</div>';try{history.replaceState(null,'',location.pathname)}catch(e){}}
+ applyRegion(!keepSel);health();await loadJobs();
+ if(!keepSel&&jobs[0])select(jobs[0].id);
+}
+for(const b of document.querySelectorAll('.regbtn'))b.onclick=()=>switchRegion(b.dataset.r);
 // ---------- upload ----------
 $('upbtn').onclick=()=>$('file').click();
 $('file').onchange=e=>upload(e.target.files);
 document.addEventListener('dragover',e=>{e.preventDefault()});
 document.addEventListener('drop',e=>{e.preventDefault();if(e.dataTransfer.files.length)upload(e.dataTransfer.files)});
 async function upload(files){
- const fd=new FormData();for(const f of files)fd.append('files',f);fd.append('hint',$('hint').value||'');
+ const fd=new FormData();for(const f of files)fd.append('files',f);fd.append('hint',$('hint').value||'');fd.append('region',region);
  $('upbtn').disabled=true;$('upbtn').textContent='Uploading…';
  try{const r=await fetch('/api/jobs',{method:'POST',body:fd});const j=await r.json();if(!r.ok)throw new Error(j.detail||'upload failed');
   await loadJobs();if(j[0])select(j[0].id)}catch(e){banner('Upload failed: '+e.message,'warn')}
@@ -179,13 +212,14 @@ async function upload(files){
 }
 // ---------- jobs ----------
 async function loadJobs(){
- jobs=await (await fetch('/api/jobs')).json();
+ allJobs=await (await fetch('/api/jobs')).json();
+ jobs=allJobs.filter(m=>(m.region||'gb')===region);
  $('jobs').innerHTML=jobs.length?jobs.map(m=>{
   const st=m.status==='running'||m.status==='queued'?'<span class="spin"></span>'+esc(m.step||m.status):(m.near?'near '+esc(m.near.name):'');
   const pg=m.n_pages>1?' · sheet '+(m.page+1)+' of '+m.n_pages:'';
-  return '<div class="job'+(m.id===sel?' on':'')+'" data-id="'+m.id+'" tabindex="0"><div class="f">'+esc(m.file)+pg+'</div><div class="s"><span class="pill '+esc(m.status)+'">'+esc(label(m.status))+'</span> '+st+(m.n_elements!=null&&m.status!=='running'?' · '+m.n_elements+' items':'')+(m.edited?' · edited':'')+'</div></div>'}).join(''):'<div class="pad note">No drawings yet. Upload a PDF, scan or DXF.</div>';
+  return '<div class="job'+(m.id===sel?' on':'')+'" data-id="'+m.id+'" tabindex="0"><div class="f">'+esc(m.file)+pg+'</div><div class="s"><span class="pill '+esc(m.status)+'">'+esc(label(m.status))+'</span> '+st+(m.n_elements!=null&&m.status!=='running'?' · '+m.n_elements+' items':'')+(m.edited?' · edited':'')+'</div></div>'}).join(''):'<div class="pad note">No '+(US()?'US':'UK')+' drawings yet. Upload a PDF, scan or DXF.</div>';
  $('empty').hidden=!!jobs.length;$('views').hidden=!jobs.length;
- const busy=jobs.some(m=>m.status==='queued'||m.status==='running');
+ const busy=allJobs.some(m=>m.status==='queued'||m.status==='running');
  if(sel){const m=jobs.find(x=>x.id===sel);if(m&&cur&&m.finished&&cur.meta.finished!==m.finished&&m.status!=='running'&&m.status!=='queued')select(sel,true);else if(m&&(m.status==='running'||m.status==='queued'))renderPending(m)}
  if(busy)setTimeout(loadJobs,1800);
 }
@@ -280,26 +314,26 @@ function renderDetail(){
  const tot=els.length||1;
  const st=m.status;
  let head='<div class="pad"><h2 style="overflow-wrap:anywhere">'+esc(m.file)+(m.n_pages>1?' · sheet '+(m.page+1):'')+'</h2><span class="pill '+esc(st)+'">'+esc(label(st))+'</span>'+(m.near?' <span class="note">near '+esc(m.near.name)+'</span>':'')+
- (st==='failed'?'<p class="note">'+esc(r.reason||m.reason||'Could not find a consistent position.')+' Add a town or postcode below, or fix it by hand.</p>':'')+
+ (st==='failed'?'<p class="note">'+esc(r.reason||m.reason||'Could not find a consistent position.')+' Add a town or '+(US()?'ZIP code':'postcode')+' below, or fix it by hand.</p>':'')+
  (st==='uncertain'?'<p class="note">The best pose failed the self-check (street labels don\'t sit on their streets). Treat positions as unverified: add a hint or fix by hand.</p>':'')+
  (st==='error'?'<p class="note">'+esc(m.error)+'</p>':'');
  const kv=[];
  if(r.drawing_type==='schematic')kv.push(['Drawing type','Schematic (placed from labels)']);
  else if(r.model)kv.push(['Fit',r.model]);
  if(r.labels_matched!=null&&r.drawing_type!=='schematic')kv.push(['Street labels agreeing',(r.labels_agreeing??0)+' of '+r.labels_matched]);
- if(r.implied_scale)kv.push(['Scale read',r.implied_scale===1?'1:1 CAD units':'1:'+r.implied_scale]);
+ if(r.implied_scale)kv.push(['Scale read',r.implied_scale===1?'1:1 CAD units':(US()?'1" = '+Math.round(r.implied_scale/12)+"' (1:"+r.implied_scale+')':'1:'+r.implied_scale)]);
  if(r.rotation_deg!=null)kv.push(['Sheet rotation',r.rotation_deg+'°']);
- if(r.median_residual_m!=null)kv.push(['Fit to roads, median',r.median_residual_m+' m']);
+ if(r.median_residual_m!=null)kv.push(['Fit to roads, median',US()?(r.median_residual_m*3.2808).toFixed(1)+' ft':r.median_residual_m+' m']);
  if(r.timings_s)kv.push(['Time',r.timings_s.total+' s']);
  head+='<dl class="kv">'+kv.map(k=>'<dt>'+esc(k[0])+'</dt><dd title="'+esc(k[1])+'">'+esc(k[1])+'</dd>').join('')+'</dl>';
  head+='<div class="note">'+els.length+' items · confidence</div><div class="bars">'+['High','Medium','Low','Unverified','Added'].map(b=>bands[b]?'<i style="width:'+(bands[b]/tot*100)+'%;background:'+BANDCOL[b]+'" title="'+b+': '+bands[b]+'"></i>':'').join('')+'</div><div class="legendrow">'+['High','Medium','Low','Unverified','Added'].filter(b=>bands[b]).map(b=>'<span><i class="dot" style="background:'+BANDCOL[b]+'"></i>'+b+' '+bands[b]+'</span>').join('')+'</div></div>';
  const kit='<div class="blk"><div class="row" style="margin-bottom:6px"><h3 style="margin:0">Network kit</h3><span class="saved" id="saved">'+(m.edited?'Edits saved':'')+'</span></div>'+
  '<div class="filters">'+Object.keys(COL).map(t=>'<label><input type="checkbox" data-t="'+t+'"'+(filt.types.has(t)?' checked':'')+'><i class="dot" style="background:'+COL[t]+'"></i>'+NAME[t]+'</label>').join('')+'</div>'+
  '<div class="row" style="margin-bottom:8px"><button class="btn sm" id="addkit" type="button">Add missing item</button><button class="btn sm" id="verall" type="button">Verify all High</button></div><div id="kit"></div></div>';
- const fix='<div class="blk"><h3>Wrong place, or not found?</h3><div class="row"><input type="text" id="rhint" placeholder="Town, village or postcode" value="'+esc((m.hints||[]).join('; '))+'"><button class="btn sm" id="rerun" type="button">Re-run</button></div>'+
+ const fix='<div class="blk"><h3>Wrong place, or not found?</h3><div class="row"><input type="text" id="rhint" placeholder="'+(US()?'Town or ZIP code':'Town, village or postcode')+'" value="'+esc((m.hints||[]).join('; '))+'"><button class="btn sm" id="rerun" type="button">Re-run</button></div>'+
  (m.preview&&r.drawing_type!=='schematic'?'<div class="row" style="margin-top:8px"><button class="btn sm" id="manual" type="button">Fix position by hand</button><span class="note">click 2 to 4 matching points</span></div>':'')+'<div id="manualbox"></div><p class="note" style="margin:8px 0 0">Re-running replaces your edits.</p></div>';
- const exp='<div class="blk"><h3>Export</h3><div class="exp">'+[['geojson','GeoJSON'],['gpkg','GeoPackage'],['shp','Shapefile'],['kml','Google Earth (KML)'],['csv','CSV (points)'],['dxf','CAD (DXF, BNG)']].map(e=>'<button class="btn sm" data-x="'+e[0]+'" type="button">'+e[1]+'</button>').join('')+
- (m.overlay?'<button class="btn sm" data-x="image" type="button" style="grid-column:1/-1">Georeferenced drawing (PNG + world file)</button>':'')+'</div><p class="note" style="margin:8px 0 0">Coordinates in WGS84 and British National Grid; includes your edits. Deleted items are left out.</p></div>';
+ const exp='<div class="blk"><h3>Export</h3><div class="exp">'+[['geojson','GeoJSON'],['gpkg','GeoPackage'],['shp','Shapefile'],['kml','Google Earth (KML)'],['csv','CSV (points)'],['dxf',US()?'CAD (DXF, State Plane ft)':'CAD (DXF, BNG)']].map(e=>'<button class="btn sm" data-x="'+e[0]+'" type="button">'+e[1]+'</button>').join('')+
+ (m.overlay?'<button class="btn sm" data-x="image" type="button" style="grid-column:1/-1">Georeferenced drawing (PNG + world file)</button>':'')+'</div><p class="note" style="margin:8px 0 0">Coordinates in WGS84 and '+esc(r.export_name||'British National Grid')+'; includes your edits. Deleted items are left out.</p></div>';
  const info='<div class="blk">'+(r.legend_learned&&r.legend_learned.length?'<div class="note">Legend learned from the sheet: '+r.legend_learned.map(e=>esc(e.label)).join('; ')+'</div>':'')+
  ((r.notes||[]).length?'<div class="note" style="margin-top:6px">'+(r.notes||[]).map(esc).join(' ')+'</div>':'')+
  '<details style="margin-top:8px"><summary>Processing log</summary><pre class="log">'+esc((r.log||[]).join('\n'))+'</pre></details>'+
@@ -347,9 +381,15 @@ function renderManual(){
  $('mcancel').onclick=()=>{manual=null;cpLayer.clearLayers();banner('');renderManual();drawSheet()};
 }
 function banner(t,kind){$('banner').innerHTML=t?'<div class="banner '+(kind||'')+'">'+esc(t)+'</div>':''}
-$('expall').onclick=()=>{window.location.href='/api/export/gpkg'};
-window.addEventListener('hashchange',()=>{const h=location.hash.slice(1);if(h&&h!==sel)select(h)});
-health();loadJobs().then(()=>{const h=location.hash.slice(1);if(h&&jobs.some(m=>m.id===h))select(h);else if(jobs[0])select(jobs[0].id)});
+$('expall').onclick=()=>{window.location.href='/api/export/gpkg?region='+region};
+window.addEventListener('hashchange',()=>{const h=location.hash.slice(1);if(h&&h!==sel)openJob(h)});
+async function openJob(id){const m=allJobs.find(x=>x.id===id);if(m&&(m.region||'gb')!==region)await switchRegion(m.region||'gb',true);select(id)}
+(async()=>{
+ try{for(const g of await (await fetch('/api/regions')).json())REG[g.key]=g}catch(e){}
+ if(!REG[region])region='gb';
+ applyRegion(false);health();await loadJobs();
+ const h=location.hash.slice(1);if(h&&allJobs.some(m=>m.id===h))openJob(h);else if(jobs[0])select(jobs[0].id);
+})();
 }
 </script>
 </body>

@@ -5,7 +5,8 @@ Environment:   FL_DATA        data directory (reference store, jobs); on a host,
                APP_PASSWORD   if set, the whole app asks for this password (HTTP basic auth, any username).
                               On a host (Railway, or FL_REQUIRE_PASSWORD=1) the app stays locked until it is set.
                MAX_UPLOAD_MB  per-file upload limit (default 80)
-On first start without a reference store, it downloads OS open data and builds it (about 10 minutes).
+Regions: "gb" (Great Britain, OS open data) and "us" (New Jersey, Census TIGER/Line). On first start
+each missing reference store is downloaded and built (UK about 10 minutes, New Jersey about 1 minute).
 """
 from __future__ import annotations
 
@@ -35,13 +36,31 @@ sys.path.insert(0, ROOT)
 from fibrelocate import __version__  # noqa: E402
 from fibrelocate import export as EX  # noqa: E402
 from fibrelocate.geom import apply  # noqa: E402
-from fibrelocate.pipeline import run_sheet, solve_manual, assemble, to_geojson, sheets  # noqa: E402
+from fibrelocate.pipeline import run_sheet, solve_manual, assemble, to_geojson, sheets, region_info  # noqa: E402
+from fibrelocate.regions import PROFILES, TYPE_NAMES  # noqa: E402
 from fibrelocate.readers import read_any  # noqa: E402
 
 DATA = os.path.abspath(os.environ.get("FL_DATA", os.path.join(ROOT, "data")))
-REF = os.path.join(DATA, "ref_gb")
-RAW = os.path.join(DATA, "raw")
 JOBS = os.path.join(DATA, "jobs")
+
+
+def _build_gb(raw, out, log):
+    from fibrelocate.build_reference import build_all
+    build_all(raw, out, log)
+
+
+def _build_us_nj(raw, out, log):
+    from fibrelocate.build_us import build_state
+    build_state("NJ", raw, out, log)
+
+
+# region key -> reference store; the UI shows one tab per region
+REGIONS = {
+    "gb": dict(label="UK", coverage="Great Britain", ref=os.path.join(DATA, "ref_gb"), raw=os.path.join(DATA, "raw"),
+               build=_build_gb, source="Ordnance Survey open data"),
+    "us": dict(label="US", coverage="New Jersey", ref=os.path.join(DATA, "ref_us_nj"), raw=os.path.join(DATA, "raw_us"),
+               build=_build_us_nj, source="US Census TIGER/Line"),
+}
 PASSWORD = os.environ.get("APP_PASSWORD") or None
 # Fail closed when hosted: network records are sensitive infrastructure data, so a hosted
 # instance without a password serves nothing but the health check.
@@ -53,7 +72,7 @@ ALLOWED = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".dxf"}
 os.makedirs(JOBS, exist_ok=True)
 
 app = FastAPI(title="FibreLocate", version=__version__)
-STATE = dict(R=None, ready=False, boot=[], error=None, started=time.time())
+STATE = dict(R={}, ready={k: False for k in REGIONS}, errors={}, boot=[], error=None, started=time.time())
 Q: "queue.Queue[tuple]" = queue.Queue()
 LOCK = threading.Lock()
 
@@ -90,21 +109,32 @@ def _boot_log(m):
     print(m, flush=True)
 
 
+def _load(key):
+    from fibrelocate.refmap import RefMap
+    cfg = REGIONS[key]
+    _boot_log(f"Loading the {cfg['coverage']} reference map")
+    STATE["R"][key] = RefMap(cfg["ref"], log=_boot_log)
+    STATE["ready"][key] = True
+    _boot_log(f"{cfg['label']} ready")
+
+
 def bootstrap():
-    try:
-        if not os.path.exists(os.path.join(REF, "READY")):
-            _boot_log("Reference map not found: downloading Ordnance Survey open data (one-off)")
-            from fibrelocate.build_reference import build_all
-            build_all(RAW, REF, _boot_log)
-            shutil.rmtree(RAW, ignore_errors=True)           # raw downloads no longer needed
-        from fibrelocate.refmap import RefMap
-        _boot_log("Loading reference map")
-        STATE["R"] = RefMap(REF, log=_boot_log)
-        STATE["ready"] = True
-        _boot_log("Ready")
-    except Exception as ex:
-        STATE["error"] = f"{type(ex).__name__}: {ex}"
-        _boot_log("Startup failed: " + STATE["error"])
+    """Load the stores that exist first, so one region is usable while another is still being built."""
+    have = [k for k, c in REGIONS.items() if os.path.exists(os.path.join(c["ref"], "READY"))]
+    for key in have + [k for k in REGIONS if k not in have]:
+        cfg = REGIONS[key]
+        try:
+            if key not in have:
+                _boot_log(f"{cfg['coverage']} reference map not found: downloading {cfg['source']} (one-off)")
+                cfg["build"](cfg["raw"], cfg["ref"], _boot_log)
+                shutil.rmtree(cfg["raw"], ignore_errors=True)    # raw downloads no longer needed
+            _load(key)
+        except Exception as ex:
+            traceback.print_exc()
+            STATE["errors"][key] = f"{type(ex).__name__}: {ex}"
+            _boot_log(f"{cfg['label']} startup failed: " + STATE["errors"][key])
+    if not any(STATE["ready"].values()):
+        STATE["error"] = "; ".join(STATE["errors"].values()) or "no reference map"
 
 
 # ---------------------------------------------------------------------------
@@ -146,16 +176,15 @@ def update_meta(jid, **kw):
 def near_place(R, xy):
     P = R.places
     d = np.hypot(P["x"].values - xy[0], P["y"].values - xy[1])
-    big = P["kind"].isin(["City", "Town", "Suburban Area", "Village"]).values
+    big = P["kind"].isin(R.prof["main_place_kinds"]).values
     d = np.where(big, d, d + 1500)                    # prefer named settlements over hamlets
     i = int(np.argmin(d))
     return dict(name=str(P["display"].iloc[i]), kind=str(P["kind"].iloc[i]), km=round(float(np.hypot(P['x'].iloc[i] - xy[0], P['y'].iloc[i] - xy[1])) / 1000, 1))
 
 
-def finish(jid, ir, result):
+def finish(jid, ir, result, R):
     """Persist outputs: result, editable features, preview, overlay, summary."""
     d = os.path.join(JOBS, jid)
-    R = STATE["R"]
     Ai = np.linalg.inv(ir.A_prev2w) if ir.A_prev2w is not None else None
     # sheet positions of detected kit (preview pixels) for the sheet view
     if Ai is not None and result.get("drawing_type") == "map-based":
@@ -165,7 +194,7 @@ def finish(jid, ir, result):
     if result.get("H_w_to_world") is not None and ir.preview is not None:
         H = np.array(result["H_w_to_world"]) @ ir.A_prev2w
         quad = apply(Ai, ir.frame_w) if ir.frame_w is not None else None
-        png, bounds = EX.map_overlay(ir.preview, H, quad)
+        png, bounds = EX.map_overlay(ir.preview, H, quad, crs=R.crs)
         with open(os.path.join(d, "overlay.png"), "wb") as f:
             f.write(png)
         overlay = dict(bounds=bounds)
@@ -185,7 +214,7 @@ def finish(jid, ir, result):
 def process(jid, kind, payload):
     d = os.path.join(JOBS, jid)
     meta = read_json(os.path.join(d, "meta.json"), {})
-    R = STATE["R"]
+    R = STATE["R"][meta.get("region", "gb")]
     t0 = time.time()
     try:
         if kind == "new":
@@ -211,14 +240,14 @@ def process(jid, kind, payload):
                 geo = solve_manual(R, ir, payload["pairs"], log)
                 result = dict(reader=ir.kind, page=ir.page, n_pages=ir.n_pages, notes=list(ir.notes) +
                               ["Position set from your control points, then fitted to the roads."],
-                              drawing_type="map-based", hints=meta.get("hints", []))
+                              drawing_type="map-based", hints=meta.get("hints", []), **region_info(R))
                 assemble(ir, geo, result)
                 result["status"] = "located"
                 result["log"] = log
                 result["legend_learned"] = [dict(label=e.label, kind=e.kind, type=e.type, dashed=e.dashed) for e in ir.legend]
         result["input"] = meta.get("file")
         result["timings_s"] = dict(result.get("timings_s", {}), total=round(time.time() - t0, 2))
-        finish(jid, ir, result)
+        finish(jid, ir, result, R)
     except Exception as ex:
         traceback.print_exc()
         update_meta(jid, status="error", step="error", error=f"{type(ex).__name__}: {ex}")
@@ -227,8 +256,15 @@ def process(jid, kind, payload):
 def worker():
     while True:
         jid, kind, payload = Q.get()
-        while not STATE["ready"]:
-            time.sleep(2)
+        reg = read_json(os.path.join(JOBS, jid, "meta.json"), {}).get("region", "gb")
+        if not STATE["ready"].get(reg):
+            Q.task_done()
+            if reg in STATE["errors"]:
+                update_meta(jid, status="error", step="error", error="Reference map unavailable: " + STATE["errors"][reg])
+            else:                              # that region's map is still being built: other jobs go first
+                time.sleep(2)
+                Q.put((jid, kind, payload))
+            continue
         try:
             process(jid, kind, payload)
         finally:
@@ -250,17 +286,38 @@ def _startup():
 # ---------------------------------------------------------------------------
 # API
 # ---------------------------------------------------------------------------
+def _ref_info(key):
+    R = STATE["R"].get(key)
+    return None if R is None else dict(streets=int(len(R.streets)), places=int(len(R.places)), postcodes=int(len(R._pc_keys)))
+
+
 @app.get("/api/health")
 def health():
-    R = STATE["R"]
-    return dict(ready=STATE["ready"], error=STATE["error"], version=__version__, queued=Q.qsize(),
-                boot=STATE["boot"][-8:], password=bool(PASSWORD), locked=LOCKED,
-                reference=None if R is None else dict(streets=int(len(R.streets)), places=int(len(R.places)),
-                                                      postcodes=int(len(R._pc_keys))))
+    return dict(ready=any(STATE["ready"].values()), regions={k: dict(ready=STATE["ready"][k], error=STATE["errors"].get(k),
+                                                                      reference=_ref_info(k)) for k in REGIONS},
+                error=STATE["error"], version=__version__, queued=Q.qsize(), boot=STATE["boot"][-8:],
+                password=bool(PASSWORD), locked=LOCKED)
+
+
+@app.get("/api/regions")
+def regions():
+    out = []
+    for k, c in REGIONS.items():
+        p = PROFILES[k]
+        R = STATE["R"].get(k)
+        if R is not None:
+            p = R.prof
+        out.append(dict(key=k, label=c["label"], coverage=c["coverage"], source=c["source"], ready=STATE["ready"][k],
+                        error=STATE["errors"].get(k), reference=_ref_info(k), view=p["view"], hint_example=p["hint_example"],
+                        postcode_name=p["postcode_name"], export_name=p["export_name"], export_units=p["export_units"],
+                        attribution=p["attribution"], type_names=TYPE_NAMES[k]))
+    return out
 
 
 @app.post("/api/jobs")
-async def create_jobs(files: list[UploadFile] = File(...), hint: str = Form("")):
+async def create_jobs(files: list[UploadFile] = File(...), hint: str = Form(""), region: str = Form("gb")):
+    if region not in REGIONS:
+        raise HTTPException(400, "region must be one of " + ", ".join(REGIONS))
     created = []
     hints = [h.strip() for h in hint.split(";") if h.strip()]
     batch = uuid.uuid4().hex[:8]
@@ -287,7 +344,7 @@ async def create_jobs(files: list[UploadFile] = File(...), hint: str = Form(""))
             os.makedirs(d)
             shutil.copy(src, os.path.join(d, "input" + ext))
             meta = dict(id=jid, file=uf.filename, page=pg, n_pages=len(pages), stored="input" + ext, created=time.time(),
-                        status="queued", step="Waiting", hints=hints, batch=batch)
+                        status="queued", step="Waiting", hints=hints, batch=batch, region=region)
             write_json(os.path.join(d, "meta.json"), meta)
             Q.put((jid, "new", {}))
             created.append(meta)
@@ -303,6 +360,7 @@ def list_jobs():
             continue
         m = read_json(os.path.join(JOBS, jid, "meta.json"))
         if m:
+            m.setdefault("region", "gb")
             out.append(m)
     out.sort(key=lambda m: (-m.get("created", 0), m.get("page", 0)))
     return out
@@ -410,7 +468,9 @@ def export_job(jid: str, fmt: str):
             ir = pickle.load(f)
         H = np.array(res["H_w_to_world"]) @ ir.A_prev2w
         quad = apply(np.linalg.inv(ir.A_prev2w), ir.frame_w) if ir.frame_w is not None else None
-        b, mime, ext = EX.georef_image_zip(ir.preview, H, quad, stem)
+        b, mime, ext = EX.georef_image_zip(ir.preview, H, quad, stem, crs=res.get("crs", "EPSG:27700"),
+                                           export_crs=res.get("export_crs"),
+                                           export_name=res.get("export_name") or "British National Grid")
         return _respond(b, mime, f"{stem}_georeferenced.zip")
     else:
         raise HTTPException(400, "format must be geojson, gpkg, kml, csv, shp, dxf or image")
@@ -418,7 +478,7 @@ def export_job(jid: str, fmt: str):
 
 
 @app.get("/api/export/{fmt}")
-def export_all(fmt: str, ids: str = ""):
+def export_all(fmt: str, ids: str = "", region: str = ""):
     want = [i for i in ids.split(",") if i]
     fcs = {}
     for jid in (want or [j for j in os.listdir(JOBS) if not j.startswith("_")]):
@@ -428,6 +488,8 @@ def export_all(fmt: str, ids: str = ""):
             continue
         meta = read_json(os.path.join(d, "meta.json"), {})
         fc = read_json(os.path.join(d, "features.json"))
+        if region and meta.get("region", "gb") != region:
+            continue
         if fc and meta.get("status") in ("located", "uncertain"):
             fcs[_stem(meta) + "_" + jid[:4]] = fc
     if not fcs:
