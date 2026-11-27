@@ -21,6 +21,10 @@ import numpy as np
 from .geom import apply
 
 NAIP = "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer/exportImage"
+# State and county imagery is far sharper where it exists. Wisconsin: WROC leaf-off, 3 to 12 inch pixels (WI DNR).
+SOURCES = {
+    "WI": "https://dnrmaps.wi.gov/arcgis_image/rest/services/DW_Imagery/EN_Image_Basemap_Latest_Leaf_Off/ImageServer/exportImage",
+}
 
 
 def fetch_ortho(bounds, epsg, res, url=NAIP, timeout=90):
@@ -53,7 +57,7 @@ def _prep(gray):
     return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(g)
 
 
-def refine(img, img_vec, A_px2w, H, epsg, res=0.3, margin=25.0, log=None):
+def refine(img, img_vec, A_px2w, H, epsg, res=0.3, margin=25.0, log=None, url=NAIP):
     """img / img_vec: full-resolution sheet renders (with and without pictures); A_px2w: sheet pixel -> W.
     Returns (H refined or None, info dict)."""
     log = log if log is not None else []
@@ -65,7 +69,7 @@ def refine(img, img_vec, A_px2w, H, epsg, res=0.3, margin=25.0, log=None):
     P = apply(Hpx, np.c_[xs * 8, ys * 8])
     x0, y0 = P.min(0) - margin
     x1, y1 = P.max(0) + margin
-    ortho, ox, oy, res = fetch_ortho((x0, y0, x1, y1), epsg, res)
+    ortho, ox, oy, res = fetch_ortho((x0, y0, x1, y1), epsg, res, url=url)
     oh, ow = ortho.shape[:2]
     # world -> ortho pixel
     W2O = np.array([[1 / res, 0, -ox / res], [0, -1 / res, oy / res], [0, 0, 1.0]])
