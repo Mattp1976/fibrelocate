@@ -269,8 +269,37 @@ def to_boq_csv(fc):
 
 
 def _mapped(rows, layer, schema):
-    m = schema["layers"][layer]["fields"]
-    return [{m.get(k, k): v for k, v in r.items() if not k.startswith("_")} for r in rows]
+    """Apply a layer's mapping: value maps (codes to the customer's names), constant fields, field renames, and
+    (with only_mapped) dropping fields the customer schema does not have."""
+    spec = schema["layers"][layer]
+    m = spec.get("fields", {})
+    vals = spec.get("values", {})
+    const = spec.get("constants", {})
+    only = spec.get("only_mapped", False)
+    out = []
+    for r in rows:
+        r = {k: v for k, v in r.items() if not k.startswith("_")}
+        for k, table in vals.items():
+            if k in r and str(r[k]) in table:
+                r[k] = table[str(r[k])]
+        row = {m.get(k, k): v for k, v in r.items() if (k in m or not only)}
+        row.update(const)
+        out.append(row)
+    return out
+
+
+def _split(rows, raw, layer, schema):
+    """Group mapped rows into output layers (one per kit type, say) when the schema asks for it."""
+    spec = schema["layers"][layer]
+    key = spec.get("split_by")
+    if not key:
+        return {spec.get("name", layer): list(range(len(rows)))}
+    names = spec.get("layer_names", {})
+    groups = {}
+    for i, r in enumerate(raw):
+        v = str(r.get(key))
+        groups.setdefault(names.get(v, f"{spec.get('name', layer)}_{v}"), []).append(i)
+    return groups
 
 
 def to_spans_csv(fc, schema=None):
@@ -303,30 +332,38 @@ def to_package(fc, stem="fibrelocate", schema_name=None):
     the field mapping used and a data dictionary."""
     schema = load_schema(schema_name)
     inf = info(fc)
-    kit = _mapped(kit_rows(fc), "kit", schema)
-    spans_r = span_rows(fc)
-    spans = _mapped(spans_r, "spans", schema)
+    kit_raw = kit_rows(fc)
+    spans_raw = span_rows(fc)
+    units = schema.get("length_units")
+    if units in ("m", "ft"):                          # the customer's length unit, whatever the region
+        for r in spans_raw:
+            r["length"] = round(r["_m"] / 0.3048 if units == "ft" else r["_m"], 1)
+            if r["_wm"] is not None:
+                r["written_value"] = round(r["_wm"] / 0.3048 if units == "ft" else r["_wm"], 1)
+    kit = _mapped(kit_raw, "kit", schema)
+    spans = _mapped(spans_raw, "spans", schema)
+    pts, lines = _live(fc, "Point"), _live(fc, "LineString")
+    layers = []                                       # (layer name, rows, geometries)
+    for name, idx in _split(kit, kit_raw, "kit", schema).items():
+        layers.append((name, [kit[i] for i in idx], [shape(pts[i]["geometry"]) for i in idx]))
+    for name, idx in _split(spans, spans_raw, "spans", schema).items():
+        layers.append((name, [spans[i] for i in idx], [shape(lines[i]["geometry"]) for i in idx]))
     lk, ls = schema["layers"]["kit"]["name"], schema["layers"]["spans"]["name"]
     buf = io.BytesIO()
     with tempfile.TemporaryDirectory() as d, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         gp = os.path.join(d, f"{stem}.gpkg")
-        pts = _live(fc, "Point")
-        if kit:
-            g = gpd.GeoDataFrame(kit, geometry=[shape(f["geometry"]) for f in pts], crs="EPSG:4326").to_crs(inf["export_crs"])
-            g.to_file(gp, layer=lk, driver="GPKG")
-        lines = _live(fc, "LineString")
-        if spans:
-            g = gpd.GeoDataFrame(spans, geometry=[shape(f["geometry"]) for f in lines], crs="EPSG:4326").to_crs(inf["export_crs"])
-            g.to_file(gp, layer=ls, driver="GPKG")
-        if os.path.exists(gp):
-            z.write(gp, f"{stem}.gpkg")
-        for name, rows in ((lk, kit), (ls, spans)):
+        for name, rows, geoms in layers:
+            if rows:
+                g = gpd.GeoDataFrame(rows, geometry=geoms, crs="EPSG:4326").to_crs(inf["export_crs"])
+                g.to_file(gp, layer=name, driver="GPKG")
             sb = io.StringIO()
             if rows:
                 w = csv.DictWriter(sb, fieldnames=list(rows[0].keys()))
                 w.writeheader()
                 w.writerows(rows)
             z.writestr(f"{name}.csv", sb.getvalue())
+        if os.path.exists(gp):
+            z.write(gp, f"{stem}.gpkg")
         z.writestr("bill_of_quantities.csv", to_boq_csv(fc)[0])
         z.writestr("field_mapping.json", json.dumps(schema, indent=1))
         unit = "US survey feet" if inf["export_units"] == "ftUS" else "metres"
@@ -335,8 +372,8 @@ def to_package(fc, stem="fibrelocate", schema_name=None):
             f"Grid: {inf['export_name']} ({inf['export_crs']}), lengths in {'feet' if inf['region'] == 'us' else 'metres'}.",
             f"Field mapping: {schema['name']} (field_mapping.json). Grid coordinates in {unit}.",
             "",
-            f"{stem}.gpkg   layers '{lk}' (points) and '{ls}' (lines), in the grid above",
-            f"{lk}.csv / {ls}.csv   the same as tables",
+            f"{stem}.gpkg   layers: " + ", ".join(n for n, rows, _ in layers if rows) + " (in the grid above)",
+            "<layer>.csv   the same as tables",
             "bill_of_quantities.csv   route lengths, cable by fibre count, duct, kit counts, spans flagged",
             "",
             "Spans run kit to kit. measured_length is re-measured from the reviewed geometry; written_length is what",

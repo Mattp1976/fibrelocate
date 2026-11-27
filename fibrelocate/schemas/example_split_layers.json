@@ -1,0 +1,28 @@
+{
+  "name": "Example customer mapping (one layer per kit type)",
+  "note": "An example of what a customer mapping can do, not any real customer's schema. To match a platform's import format: set each layer's output name and field names, translate codes with 'values', add fixed fields with 'constants', drop everything else with 'only_mapped', split kit into one layer per type with 'split_by', and choose 'length_units'. Then export with ?schema=<file name>.",
+  "length_units": "ft",
+  "layers": {
+    "kit": {
+      "name": "Structures",
+      "split_by": "type",
+      "layer_names": {"CH": "Handholes", "POLE": "Poles", "CAB": "Cabinets", "SC": "SpliceClosures", "DP": "Terminals"},
+      "values": {"type": {"CH": "HANDHOLE", "POLE": "POLE", "CAB": "FDH", "SC": "SPLICE_CLOSURE", "DP": "MST"}},
+      "constants": {"STATUS": "PROPOSED", "SOURCE": "FibreLocate"},
+      "only_mapped": true,
+      "fields": {"id": "STRUCTURE_ID", "type": "STRUCTURE_TYPE", "band": "LOCATION_CONFIDENCE", "verified": "QA_VERIFIED",
+                 "longitude": "LONGITUDE", "latitude": "LATITUDE", "x": "EASTING", "y": "NORTHING"}
+    },
+    "spans": {
+      "name": "Spans",
+      "split_by": "type",
+      "layer_names": {"UG": "UndergroundSpans", "OH": "AerialSpans"},
+      "values": {"type": {"UG": "UNDERGROUND", "OH": "AERIAL"}},
+      "constants": {"STATUS": "PROPOSED", "SOURCE": "FibreLocate"},
+      "only_mapped": true,
+      "fields": {"sid": "SPAN_ID", "type": "PLACEMENT", "from_id": "FROM_STRUCTURE", "to_id": "TO_STRUCTURE",
+                 "length": "LENGTH_FT", "written_value": "DESIGN_LENGTH_FT", "fibres": "FIBER_COUNT", "duct": "CONDUIT",
+                 "checks": "QA_NOTES"}
+    }
+  }
+}

@@ -547,7 +547,7 @@ def extract_routes(img_wb, frame_mask, entries, symbols, px_mm, gray_mode=False)
 # ---------------------------------------------------------------------------
 # base-map linework (for registration)
 # ---------------------------------------------------------------------------
-def base_linework(img_wb, frame_mask, exclude_mask, px_mm, max_pts=14000, rng=None):
+def base_linework(img_wb, frame_mask, exclude_mask, px_mm, max_pts=24000, rng=None):
     lab = _lab(img_wb)
     L = lab[:, :, 0]
     chroma = np.hypot(lab[:, :, 1] - 128, lab[:, :, 2] - 128)
@@ -560,5 +560,13 @@ def base_linework(img_wb, frame_mask, exclude_mask, px_mm, max_pts=14000, rng=No
     pts = np.argwhere(sk)[:, ::-1].astype(float)        # (u, v)
     rng = rng or np.random.default_rng(0)
     if len(pts) > max_pts:
-        pts = pts[rng.choice(len(pts), max_pts, replace=False)]
+        # base maps draw kerbs dark and parcel / lot lines screened (lighter): when thinning, keep the dark first
+        Ld = L[pts[:, 1].astype(int), pts[:, 0].astype(int)]
+        dark = np.where(Ld < 140)[0]
+        light = np.where(Ld >= 140)[0]
+        if len(dark) >= max_pts:
+            keep = rng.choice(dark, max_pts, replace=False)
+        else:
+            keep = np.r_[dark, rng.choice(light, max_pts - len(dark), replace=False)]
+        pts = pts[keep]
     return pts

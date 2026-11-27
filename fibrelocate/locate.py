@@ -53,6 +53,8 @@ ID_LIKE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$", re.I)
 def street_observations(R, texts):
     obs, seen = [], {}
     for t in texts:
+        if getattr(t, "source", "") == "route-ocr":     # quantities read along cables are not street names
+            continue
         s = t.text.strip()
         letters = sum(c.isalpha() for c in s)
         if letters < 4 or ID_LIKE.match(s) or NON_STREET.match(s) or (norm_name(s) or "") in SHEET_WORDS:
@@ -459,11 +461,33 @@ def georeference(R, ir, log=None, hints=None, progress=None):
         log.append(f"scale held at the stated 1:{ir.scale_hint}")
     log.append(f"self-check: {best['lc']:.0%} of matched street labels sit on their street under the final pose")
     lc_ok = best["lc"] >= (0.6 if len(obs) >= 4 else 0.5)
-    status = "located" if (best["inl"] >= 0.35 and best["hyp"]["nlab"] >= 2 and lc_ok) else "uncertain"
+    # Inliers measure how much of the DRAWING fits the reference; base maps full of parcel lines, notes and other
+    # linework the reference doesn't have score low even when the fit is right. Coverage measures how much of the
+    # REFERENCE inside the sheet is matched by the drawing: clutter doesn't lower it, a wrong pose does.
+    cov = reference_coverage(best["Q"], best["H"], ir)
+    fit = max(best["inl"], cov)
+    log.append(f"fit: {best['inl']:.0%} of the drawing's linework and {cov:.0%} of the reference roads inside the sheet agree")
+    status = "located" if (fit >= 0.35 and best["hyp"]["nlab"] >= 2 and lc_ok) else "uncertain"
     return dict(status=status, H=best["H"], H_sim=H_sim, model=model, inlier_frac=best["inl"], median_resid=best["med"],
+                coverage=cov, fit_quality=fit,
                 labels_agreeing=best["hyp"]["nlab"], labels_matched=len(obs), mode=best["mode"], label_consistency=best["lc"],
                 metres_per_unit=s, rotation_deg=math.degrees(psi) % 360, log=log, obs=obs,
                 resid=best["d"], area=best["area"], places=places)
+
+
+def reference_coverage(Q, H, ir, tol=4.0):
+    """Share of reference linework inside the sheet that has drawing linework within `tol` metres."""
+    X = apply(H, ir.base_pts)
+    if ir.frame_w is not None:
+        fr = shapely.Polygon(apply(H, ir.frame_w)).buffer(-15)
+        if fr.is_empty or not fr.is_valid:
+            return 0.0
+        inside = shapely.contains_xy(fr, Q[:, 0], Q[:, 1])
+        Q = Q[inside]
+    if len(Q) < 30 or len(X) < 30:
+        return 0.0
+    d, _ = cKDTree(X).query(Q, distance_upper_bound=tol)
+    return float(np.isfinite(d).mean())
 
 
 def element_confidence(ir, geo, xy_world, radius=45.0):
@@ -472,7 +496,7 @@ def element_confidence(ir, geo, xy_world, radius=45.0):
     d = geo["resid"]
     tree = cKDTree(X)
     out = []
-    g_inl = geo["inlier_frac"]
+    g_inl = geo.get("fit_quality", geo["inlier_frac"])
     glob = min(1.0, max(0.0, (g_inl - 0.2) / 0.45)) * min(1.0, 0.4 + 0.15 * geo["labels_agreeing"])
     for p in xy_world:
         idx = tree.query_ball_point(p, radius)

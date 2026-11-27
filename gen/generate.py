@@ -206,6 +206,80 @@ def draw_span_labels(c, case, xf, boxes, size_pt=5.0):
     return out
 
 
+def us_clutter(c, case, R, xf, rng, roads, boxes):
+    """What real US construction prints carry besides the network: parcel (lot) lines off the right-of-way,
+    house numbers, a general-notes box over the map and a match line to the next sheet. None of it is in the
+    reference map, so it tests that the fit and the readers ignore it."""
+    wscale = case["width_scale"]
+    poly = case["_poly"]
+    cl = [g for g, f in zip(roads.geometry.values, roads["function"].values) if f in ("Local Road", "Secondary Road")]
+    allc = shapely.union_all(list(roads.geometry.values)) if len(roads) else None
+    c.setStrokeColorRGB(0.62, 0.62, 0.62)
+    c.setLineWidth(0.12 * MM)
+    nums = []
+    for g, f in zip(roads.geometry.values, roads["function"].values):
+        if f not in ("Local Road", "Secondary Road") or g.length < 40:
+            continue
+        row = R.half_width.get(f, 4.5) * wscale + 3.5
+        base_no = int(rng.integers(1, 9)) * 100
+        k = 0
+        for d in np.arange(rng.uniform(5, 15), g.length - 5, rng.uniform(16, 24)):
+            p = g.interpolate(d)
+            q = g.interpolate(min(g.length, d + 1))
+            v = np.array([q.x - p.x, q.y - p.y])
+            if np.hypot(*v) < 1e-6:
+                continue
+            v /= np.hypot(*v)
+            nrm = np.array([-v[1], v[0]])
+            for sgn in (1, -1):
+                a = np.array([p.x, p.y]) + sgn * nrm * row
+                b = a + sgn * nrm * rng.uniform(28, 40)
+                seg = LineString([a, b])
+                if allc is not None and seg.distance(allc) < row * 0.8:
+                    continue
+                if not poly.buffer(-5).contains(Point(*a)):
+                    continue
+                _polyline(c, xf(np.array([a, b])))
+                if rng.random() < 0.5:
+                    mid = a + sgn * nrm * 9 + v * 8
+                    nums.append((xf(mid)[0], str(base_no + 2 * k + (1 if sgn > 0 else 0))))
+            k += 1
+    for (x, y), t in nums:
+        bx = box(x - 2.2, y - 1.0, x + 2.2, y + 1.0)
+        if any(bx.intersects(b) for b in boxes):
+            continue
+        boxes.append(bx)
+        text_rot(c, x, y, t, 4.2, 0, rgb=(0.45, 0.45, 0.45))
+    # match line to the next sheet, near one frame edge
+    fx0, fy0, fx1, fy1 = FRAME
+    if rng.random() < 0.8:
+        xm = fx1 - rng.uniform(14, 30)
+        c.setStrokeColorRGB(0.1, 0.1, 0.1)
+        c.setLineWidth(0.6 * MM)
+        c.setDash([6 * MM, 1.5 * MM, 1 * MM, 1.5 * MM])
+        c.line(xm * MM, (fy0 + 3) * MM, xm * MM, (fy1 - 3) * MM)
+        c.setDash()
+        ym = (fy0 + fy1) / 2 + rng.uniform(-60, 60)
+        text_rot(c, xm - 2.5, ym, f"MATCH LINE - SEE SHEET {int(rng.integers(2, 14))}", 6.5, 90, rgb=(0.1, 0.1, 0.1))
+    # general notes box over the map
+    w, h = 92, 30
+    corner = rng.integers(0, 2)
+    x0 = fx0 + 3 if corner == 0 else fx1 - 3 - w - 32
+    y0 = fy0 + 3
+    c.setFillColorRGB(1, 1, 1)
+    c.setStrokeColorRGB(0, 0, 0)
+    c.setLineWidth(0.3 * MM)
+    c.rect(x0 * MM, y0 * MM, w * MM, h * MM, fill=1, stroke=1)
+    notes = ["GENERAL NOTES:", '1. ALL UG FIBER IN 1-1.25" HDPE UNLESS NOTED OTHERWISE.',
+             "2. CONTRACTOR TO CALL 811 BEFORE ANY EXCAVATION.", "3. VERIFY POLE ATTACHMENT HEIGHTS IN FIELD.",
+             '4. MINIMUM COVER 36" IN RIGHT OF WAY.', "5. RESTORE ALL DISTURBED AREAS TO ORIGINAL CONDITION."]
+    c.setFillColorRGB(0, 0, 0)
+    for i, t in enumerate(notes):
+        c.setFont("Helvetica-Bold" if i == 0 else "Helvetica", 5.2)
+        c.drawString((x0 + 2) * MM, (y0 + h - 4.5 - i * 4.4) * MM, t)
+    boxes.append(box(x0, y0, x0 + w, y0 + h))
+
+
 def place_key(R, town):
     return norm_place_us(place_queries_us(town)[-1].title()) if R.region == "us" else norm_name(town)
 
@@ -736,6 +810,8 @@ def render_pdf(path, case, R, rng):
         labels = [(us_label(nm, rng), x, y, a) for nm, x, y, a in labels]
     for nm, x, y, a in labels:
         text_rot(c, x, y, nm, lab_size / 0.3528, a, rgb=st["base_ink"])
+    if us and kind == "lld" and case.get("clutter", True):
+        us_clutter(c, case, R, xf, rng, roads, label_boxes)
     # ---------------- network ----------------
     for r in case["_routes"]:
         rgb, dash = st["routes"][r["type"]]

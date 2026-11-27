@@ -366,6 +366,134 @@ def spot_text(gray, region_mask, px_mm, exclude_mask=None):
 # ---------------------------------------------------------------------------
 # PDF / raster -> IR
 # ---------------------------------------------------------------------------
+QTY_CHARS = "0123456789'\"-.,xX/FfHDPECTmMSRductsN "
+_QTY_HINT = re.compile(r"\d\s*(?:'|\"|F\b|FT\b|M\b|MM\b|CT\b)|\d\s*[-xX]\s*\d", re.I)
+
+
+def read_route_text(gray, routes, px_mm, max_tiles=260):
+    """Quantities are written along the cable they describe ("235' 144F 2-1.25\" HDPE"). Small text over linework is
+    lost by whole-page spotting, so read strips either side of each traced route instead: each strip is cut parallel
+    to the route, uprighted, cleaned of the long parallel lines (the route itself, kerbs) and read in one batched
+    Tesseract call with a quantity-only character set. Returns Text in image pixels (like spot_text)."""
+    near, far = 0.3 * px_mm, 4.4 * px_mm
+    hgt = far - near
+    win, step = 55 * px_mm, 38 * px_mm
+    f = 20.0 / px_mm                                  # ~20 px per mm for tesseract
+    tiles, meta = [], []
+
+    def windows(P):
+        seg = np.hypot(*np.diff(P, axis=0).T)
+        cum = np.r_[0, np.cumsum(seg)]
+        L = cum[-1]
+        if L < 7 * px_mm:
+            return []
+        out = []
+        starts = list(np.arange(0, max(L - win, 0) + 1e-6, step)) or [0.0]
+        if starts[-1] + win < L:
+            starts.append(max(0.0, L - win))
+
+        def at(d):
+            k = int(np.clip(np.searchsorted(cum, d, side="right") - 1, 0, len(seg) - 1))
+            t = (d - cum[k]) / max(seg[k], 1e-9)
+            return P[k] + (P[k + 1] - P[k]) * t
+
+        def add(d0, d1, depth=0):
+            a, b = at(d0), at(d1)
+            ch = b - a
+            n_ = float(np.hypot(*ch))
+            if n_ < 6 * px_mm:
+                return
+            u = ch / n_
+            mid = P[(cum >= d0) & (cum <= d1)]
+            dev = np.abs((mid - a) @ np.array([-u[1], u[0]])).max() if len(mid) else 0.0
+            if dev > 1.2 * px_mm and depth < 3:
+                m = (d0 + d1) / 2
+                add(d0, m, depth + 1)
+                add(m, d1, depth + 1)
+                return
+            out.append((a, b))
+        for d0 in starts:
+            add(d0, min(L, d0 + win))
+        return out
+
+    for ri, r in enumerate(routes):
+        P = np.asarray(r["pix"], float)
+        if len(P) < 2:
+            continue
+        for a, b in windows(P):
+            d = b - a
+            n_ = float(np.hypot(*d))
+            d = d / n_
+            if d[0] < -1e-6 or (abs(d[0]) <= 1e-6 and d[1] > 0):    # read left to right (or upwards)
+                a, b, d = b, a, -d
+            nrm = np.array([-d[1], d[0]])                           # strip 'down' in the image
+            for t0 in (-far, near):
+                M = np.array([[d[0], nrm[0], a[0] + t0 * nrm[0]], [d[1], nrm[1], a[1] + t0 * nrm[1]]], np.float64)
+                crop = cv2.warpAffine(gray, M, (int(n_), int(hgt)), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                                      borderValue=255)
+                ink = crop < 150
+                if ink.mean() < 0.01:
+                    continue
+                lines = cv2.morphologyEx(ink.astype(np.uint8), cv2.MORPH_OPEN, np.ones((1, max(8, int(5 * px_mm))), np.uint8))
+                crop = crop.copy()
+                crop[cv2.dilate(lines, np.ones((3, 1), np.uint8)) > 0] = 255
+                if (crop < 150).mean() < 0.006:
+                    continue
+                crop = cv2.resize(crop, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+                tiles.append(crop)
+                meta.append((a, d, nrm, t0))
+                if len(tiles) >= max_tiles:
+                    break
+    if not tiles:
+        return []
+    gap = 30
+    Wc = max(t.shape[1] for t in tiles) + 40
+    Hc = sum(t.shape[0] + gap for t in tiles) + gap
+    canvas = np.full((Hc, Wc), 255, np.uint8)
+    spans = []
+    y = gap
+    for t in tiles:
+        canvas[y:y + t.shape[0], 20:20 + t.shape[1]] = t
+        spans.append((y, y + t.shape[0]))
+        y += t.shape[0] + gap
+    import shlex                                     # the set holds ' and ": quote it for pytesseract's shlex split
+    cfg = "--psm 6 -c tessedit_char_whitelist=" + shlex.quote(QTY_CHARS.replace(" ", "")) + " -c preserve_interword_spaces=1"
+    dd = pytesseract.image_to_data(canvas, config=cfg, output_type=pytesseract.Output.DICT)
+    words = {}
+    starts = np.array([s_[0] for s_ in spans])
+    for i in range(len(dd["text"])):
+        w = dd["text"][i].strip()
+        if not w:
+            continue
+        cyw = dd["top"][i] + dd["height"][i] / 2
+        k = int(np.searchsorted(starts, cyw, side="right") - 1)
+        if k < 0 or not (spans[k][0] - 4 <= cyw <= spans[k][1] + 4):
+            continue
+        words.setdefault(k, []).append((dd["left"][i] - 20, dd["width"][i], w, float(dd["conf"][i])))
+    out = []
+    for k, ws in words.items():
+        ws.sort()
+        # split a strip into separate labels where the gap between words is large (two labels on one long span)
+        groups, cur = [], [ws[0]]
+        for w in ws[1:]:
+            if w[0] - (cur[-1][0] + cur[-1][1]) > 3.0 * 20:
+                groups.append(cur)
+                cur = [w]
+            else:
+                cur.append(w)
+        groups.append(cur)
+        a, d, nrm, t0 = meta[k]
+        for g in groups:
+            txt = " ".join(w[2] for w in g).replace(",", ".")
+            if not _QTY_HINT.search(txt):
+                continue
+            x0, x1 = g[0][0] / f, (g[-1][0] + g[-1][1]) / f
+            c = a + d * ((x0 + x1) / 2) + nrm * (t0 + hgt / 2)
+            out.append(Text(txt, float(c[0]), float(c[1]), float(math.atan2(-d[1], d[0])), 1.8 * px_mm,
+                            max(x1 - x0, px_mm), conf=float(np.mean([w[3] for w in g])), source="route-ocr"))
+    return out
+
+
 def _text_rect_mask(shape, texts, pad):
     m = np.zeros(shape[:2], np.uint8)
     for t in texts:
@@ -410,13 +538,26 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
     timings["symbols"] = time.time() - t0
     t0 = time.time()
     routes = vision.extract_routes(img_wb, fmask, legend, symbols, px_mm, gray_mode=gray_mode)
+    route_texts = []
+    if not have_text_layer and routes:              # scans: read the quantities written along the routes
+        t1 = time.time()
+        try:
+            route_texts = read_route_text(cv2.cvtColor(img_wb, cv2.COLOR_RGB2GRAY), routes, px_mm)
+        except Exception:
+            route_texts = []
+        timings["route_text"] = time.time() - t1
+    # (route texts stay out of the base-map exclusion: their strips overlap the kerb lines beside the cable)
     excl = _text_rect_mask(img.shape, map_texts, pad=0.4 * px_mm)
+    map_texts = map_texts + route_texts
     for d in symbols:
         cv2.circle(excl, (int(d["u"]), int(d["v"])), int(d["size"] * 0.75), 1, -1)
     lab_wb = cv2.cvtColor(img_wb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    chroma_wb = np.hypot(lab_wb[:, :, 1] - 128, lab_wb[:, :, 2] - 128)
     for e in legend:
         if e.kind == "line" and e.chromatic and not gray_mode:
-            ev = vision.colour_evidence(lab_wb, e.colour, de_max=45) > 0.3
+            # cable colours are left out of the base map; on a scan a washed-out blue sits close to grey, so only
+            # clearly coloured pixels count (grey kerb lines must survive)
+            ev = (vision.colour_evidence(lab_wb, e.colour, de_max=45) > 0.3) & (chroma_wb > 12)
             excl |= cv2.dilate(ev.astype(np.uint8), np.ones((5, 5), np.uint8))
     base = vision.base_linework(img_wb, fmask, excl, px_mm)
     timings["routes_linework"] = time.time() - t0

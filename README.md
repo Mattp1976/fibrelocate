@@ -18,7 +18,15 @@ FibreLocate takes a fibre network design drawing that carries no GIS data. It wo
   - spans from kit to kit, with from/to IDs and measured lengths
   - the lengths, fibre counts and duct written on the drawing, attached to the right span and carried along each cable run
   - written vs measured length checks, open ends, and a bill of quantities
-- **Construction package:** one ZIP with kit and spans (GeoPackage and CSV), the bill of quantities, a data dictionary and a field-mapping file. A customer's import schema is a new mapping file in `fibrelocate/schemas/`; the code doesn't change.
+- **Construction package:** one ZIP with kit and spans (GeoPackage and CSV), the bill of quantities, a data dictionary and a field-mapping file. A customer's import schema is a new mapping file in `fibrelocate/schemas/`; the code doesn't change. A mapping can:
+  - rename layers and fields
+  - translate codes (CH to HANDHOLE)
+  - add fixed fields (STATUS = PROPOSED)
+  - drop unmapped fields
+  - split kit into one layer per type (Poles, Handholes, ...)
+  - choose feet or metres
+
+  See `schemas/example_split_layers.json`, and export with `?schema=example_split_layers`.
 - **No model APIs:** nothing calls an AI model API, and drawings stay on the server that runs the app.
 
 ## The app
@@ -130,19 +138,23 @@ python -m fibrelocate.pipeline drawing.pdf --hint "Rugby" --out out/
 - feet scales and US legends
 - aerial strand on poles, handholes and vaults
 - a scan, a ZIP-code-only sheet, a rotated sheet, a high-level design and a CAD file in feet
+- the clutter of real prints: parcel lines, house numbers, a general-notes box over the map, and a match line
 
 Score them with `FL_REF=data/ref_us_nj FL_TESTSET=testset_us python bench/run_benchmark.py`. Latest US results:
 
 - **Located:** 8 of 8.
-- **Whole-sheet error:** median about 0.7 m. Range 0.4–1.6 m, except two sparse sheets at about 4 m: a Princeton sheet of near-parallel streets, and a 1" = 200' high-level design with only five street labels.
-- **Kit:** 157 of 157 items found, with no false detections.
-- **Item accuracy:** median position error 1.1 m; 71% of items within 3 m. Most of the rest are on the two sparse sheets.
-- **Time:** mean 20 s per sheet, slowest 35 s.
+- **Whole-sheet error:** median about 0.65 m. Range 0.3–1.6 m, except a 1" = 200' high-level design with only five street labels, at 5.8 m.
+- **Kit:** 154 of 157 items found, with no false detections.
+- **Item accuracy:** median position error 0.9 m; 82% of items within 3 m. Most of the rest are on the high-level design.
+- **Time:** about 20 s per sheet, slowest about 35 s.
 - **Quantities** (US set, vector PDF and CAD sheets):
   - written lengths read and attached to the right span: 64 of 64
   - fibre counts: 68 of 69
   - duct sizes: 28 of 28
   - spans completed kit to kit: 82%; the rest are flagged as open ends for review
+- **Quantities on scans:** read in strips along each traced cable, uprighted and cleaned of the parallel lines.
+  - Clean scans: about 9 of 18 written lengths, and 16 of 19 fibre counts.
+  - Cluttered scans (house numbers and lot lines beside the cable): 3 of 15 written lengths, 8 of 11 fibre counts.
 - **Other states:** Delaware drawings (Dover, Newark) were located to 0.6–0.7 m, with exports in Delaware State Plane.
 
 Latest results, with the national reference:
@@ -160,7 +172,7 @@ Latest results, with the national reference:
 
 - The test drawings are synthetic. Their base mapping derives from the same OS or TIGER data as the reference, so real drawings will fit less tightly: on OS MasterMap, or on US county parcel and planimetric base maps. Expect 1–3 m. TIGER centrelines are themselves only good to a few metres in places.
 - The US reference has roads but no building outlines.
-- Quantities on scanned drawings: the small span text is rarely read by OCR yet, so scans get measured lengths but few written ones.
+- Quantities on scanned drawings: read along each cable, but small text over lot lines and house numbers is still often missed, so scans rely more on measured lengths.
 - US schematics are placed at junctions only; TIGER address ranges are not used yet.
 - The pipeline needs readable street names, or a reviewer's 2–4 clicks. Matching on road shape alone is not built yet.
 - Kit detection needs a legend on the sheet, or block names in CAD.
