@@ -25,8 +25,9 @@ from shapely.geometry import box, Point
 from .geom import apply, similarity, fit_similarity, fit_homography, angdiff_pi, decompose_similarity
 from .refmap import sample_lines, norm_name, has_name
 
-NON_STREET = re.compile(r"^(LEGEND|KEY|SCALE|NORTH|N|DATE|REV|CLIENT|PROJECT|TITLE|DRAWING|AREA|LOCATION|SITE|MATCH ?LINE|"
-                        r"STA|STATION|SHEET|PERMIT|PROPOSED|EXISTING|GRAPHIC SCALE)\b", re.I)
+NON_STREET = re.compile(r"^(?:NORTH|N)\.?$|^(LEGEND|KEY|SCALE|DATE|REV|CLIENT|PROJECT|TITLE|DRAWING|AREA|LOCATION|SITE|MATCH ?LINE|"
+                        r"STA|STATION|SHEET|PERMIT|PROPOSED|EXISTING|GRAPHIC SCALE|HORIZONTAL|VERTICAL)\b"
+                        r"|^[A-Z .'-]+,\s*[A-Z]{2}\.?$", re.I)          # "DENVER, CO": a city and state, not a street
 # drawing vocabulary that must never be read as a place (CLIENT ~ Clent, SCALE ~ Scales, TITLE ~ Titley, Chamber ~ Camber)
 SHEET_WORDS = {"CLIENT", "PROJECT", "TITLE", "SCALE", "DATE", "REV", "REVISION", "DRAWING", "DRAWING NO", "DRAWN", "CHECKED",
                "APPROVED", "AREA", "LOCATION", "SITE", "LEGEND", "KEY", "NORTH", "SHEET", "STATUS", "NOTES", "PHASE",
@@ -47,6 +48,8 @@ def _is_sheet_word(text):
     if n in SHEET_WORDS or any(w in n.split() for w in ("COPYRIGHT", "OPENDATA", "CROWN")):
         return True
     return classify_label(text, "point") is not None or classify_label(text, "line") is not None
+from .regions import US_STATES as _USS
+_US_STATE_NAMES = {v[1].upper(): k for k, v in _USS.items()}
 ID_LIKE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$", re.I)
 
 
@@ -59,6 +62,8 @@ def street_observations(R, texts):
         letters = sum(c.isalpha() for c in s)
         if letters < 4 or ID_LIKE.match(s) or NON_STREET.match(s) or (norm_name(s) or "") in SHEET_WORDS:
             continue
+        if R.region == "us" and (_US_STATE_NAMES.get(s.upper().strip(" .,")) or re.search(r"\b(COUNTY|PARISH|BOROUGH)\s*$", s, re.I)):
+            continue                                   # title-block geography, not a street label
         m = R.match_street(s, limit=3, cutoff=84)
         if not m:
             continue
@@ -138,8 +143,8 @@ def coarse_candidates(R, obs, places, max_cands=4):
     gate = np.minimum(1.0, nlab / 2.0) if lab_inst else np.ones(len(C))
     for p in places:
         d = np.hypot(C[:, 0] - p["x"], C[:, 1] - p["y"])
-        rad = R.postcode_radius if p.get("kind") == "postcode" else R.place_radius
-        g = np.ones(len(C)) if p.get("kind") == "hint" else gate
+        rad = 400.0 if p.get("kind") == "geo" else (R.postcode_radius if p.get("kind") == "postcode" else R.place_radius)
+        g = np.ones(len(C)) if p.get("kind") in ("hint", "geo") else gate
         support += g * p.get("weight", 1.2) * np.exp(-(d / rad) ** 2) * (p["score"] / 100)
     order = np.argsort(-support)
     out = []
@@ -324,8 +329,10 @@ def icp(P, H0, Q, tree, model="similarity", iters=45, schedule=(16, 12, 9, 7, 5,
 def frame_bounds(H, frame_w, base_pts, margin=90.0):
     if frame_w is not None:
         X = apply(H, frame_w)
-    else:
+    elif len(base_pts):
         X = apply(H, base_pts[:: max(1, len(base_pts) // 500)])
+    else:
+        X = apply(H, [[0.0, 0.0]])
     x0, y0 = X.min(0) - margin
     x1, y1 = X.max(0) + margin
     return (x0, y0, x1, y1)
@@ -348,27 +355,80 @@ def scale_candidates(ir, region="gb"):
         c = [base * ir.scale_hint]
         if ir.kind == "raster":                      # paper size assumed: allow other A-sizes
             c += [base * ir.scale_hint * f for f in (0.707, 1.414, 0.5, 2.0)]
+        else:                                        # a D-size plan printed half size (or the reverse)
+            c += [base * ir.scale_hint * f for f in (0.5, 2.0)]
         if ir.scale_hint not in std:                 # unusual value: keep the standard set as fallback
             c += [base * N for N in std]
         return c
     return [base * N for N in std]
 
 
-def label_consistency(R, obs, H, tol=14.0):
-    """Fraction of matched street labels that land on (a road carrying) their street name."""
+def label_consistency(R, obs, H, tol=14.0, ang_tol_deg=30.0, directional=False):
+    """Fraction of matched street labels that land on (a road carrying) their street name AND run along it.
+    The direction test matters on street grids: a pose turned 90 degrees about a junction still puts each label
+    within a few metres of its street, but now across it."""
     if not obs:
         return 0.0
     P = apply(H, [[o["text"].cx, o["text"].cy] for o in obs])
+    psi = decompose_similarity(H)[1]
     x0, y0 = P.min(0) - 60
     x1, y1 = P.max(0) + 60
     roads = R.roads_in((x0, y0, x1, y1), margin=200)
-    ok = 0
+    ok, on, along = 0, 0, 0
+    tol_a = math.radians(ang_tol_deg)
     for o, p in zip(obs, P):
         names = [n for n, _ in o["matches"][:2]]
         sel = roads[has_name(roads, names)]
-        if len(sel) and float(shapely.distance(sel.geometry.values, Point(*p)).min()) < tol:
-            ok += 1
-    return ok / len(obs)
+        if not len(sel):
+            continue
+        near = sel[shapely.distance(sel.geometry.values, Point(*p)) < tol]
+        if not len(near):
+            continue
+        on += 1
+        pts, dirs = sample_lines(near.geometry.values, step=2.0)
+        if not len(pts):
+            continue
+        k = int(np.argmin(np.hypot(*(pts - p).T)))
+        a_road = math.atan2(dirs[k, 1], dirs[k, 0])
+        if o["text"].length < 2.5 * o["text"].size or angdiff_pi(np.array([a_road]), o["text"].angle + psi)[0] < tol_a:
+            along += 1
+    if directional:                     # of the labels on their street, the share that also run along it
+        return along / on if on else 0.0
+    return on / len(obs)
+
+
+def geo_anchors(R, ir):
+    """Latitude / longitude written on the sheet, in the reference grid: [(W point, world point)]."""
+    out = []
+    x0, y0, x1, y1 = R.extent
+    for g in getattr(ir, "geo_points", []) or []:
+        lat, lon = g["lat"], g["lon"]
+        if R.region == "us" and lon > 0:
+            lon = -lon                                  # the minus sign is often dropped on US sheets
+        if R.region == "us" and not (17 < lat < 72):
+            continue
+        X, Y = R.from_wgs84.transform(lon, lat)
+        if x0 - 5000 <= X <= x1 + 5000 and y0 - 5000 <= Y <= y1 + 5000:
+            out.append((np.array([g["x"], g["y"]]), np.array([X, Y])))
+    return out
+
+
+def geo_error(H, anchors):
+    """Distance (m) between where the pose puts each lat/long callout and the coordinate written in it."""
+    if not anchors:
+        return None
+    P = apply(H, [a for a, _ in anchors])
+    return float(np.median([np.hypot(*(p - b)) for p, (_, b) in zip(P, anchors)]))
+
+
+def stated_scale_ok(ir, H, tol=0.12):
+    """None if the sheet states no scale; else whether the fitted scale agrees with it (half- or double-size
+    prints of a D-size sheet allowed)."""
+    if not (ir.scale_hint and ir.unit_m) or ir.is_schematic or ir.kind == "dxf":
+        return None
+    r = decompose_similarity(H)[0] / (ir.unit_m * ir.scale_hint)
+    fs = (1.0, 2.0, 0.5) + ((0.707, 1.414) if ir.kind == "raster" else ())
+    return min(abs(r / f - 1) for f in fs) < tol
 
 
 def georeference(R, ir, log=None, hints=None, progress=None):
@@ -376,6 +436,11 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     progress = progress or (lambda *a: None)
     obs = street_observations(R, ir.map_texts)
     places = place_observations(R, ir.title_lines, hints)
+    anchors = geo_anchors(R, ir)
+    for _, wpt in anchors:
+        places.append(dict(name="lat/long on sheet", score=100.0, x=float(wpt[0]), y=float(wpt[1]), kind="geo", weight=4.0))
+    if anchors:
+        log.append(f"latitude / longitude written on the sheet: {len(anchors)}")
     log.append(f"street labels read: {len(ir.map_texts)}; matched to gazetteer: {len(obs)}; place names / postcodes: "
                f"{sorted(set(p['name'] for p in places))}")
     progress("Finding the area from street names")
@@ -387,16 +452,27 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     tried = 0
     modes = ("casing", "centre")
     pf = None
+    geo_tried = False
     for (cx, cy, sup, nl) in cands[:3]:
         progress("Locking the drawing to the roads")
         hyps = hough_anchor(R, obs, (cx, cy), scales)
+        if len(anchors) >= 2 and not geo_tried:      # two written coordinates fix scale, rotation and position
+            geo_tried = True
+            A = np.array([a for a, _ in anchors]); B = np.array([b for _, b in anchors])
+            if np.ptp(A, axis=0).max() > 200 and np.ptp(B, axis=0).max() > 5:
+                Hg = fit_similarity(A, B)
+                Hg = Hg[0] if isinstance(Hg, tuple) else Hg
+                sg, pg, tg = decompose_similarity(Hg)
+                hyps = [dict(s=sg, psi=pg % (2 * math.pi), t=tg, support=9.0, nlab=len(anchors), H=Hg)] + hyps
+                log.append(f"pose hypothesis from the written coordinates (1:{sg / ir.unit_m:.0f})" if ir.unit_m else
+                           "pose hypothesis from the written coordinates")
         log.append(f"candidate area ({cx:.0f},{cy:.0f}) support={sup:.2f} labels={nl}: {len(hyps)} pose hypotheses")
         if hyps and pf is None and len(ir.base_pts) >= 60:
             pf = paired_fraction(apply(hyps[0]["H"], ir.base_pts))
             if pf < 0.3:
                 modes = ("centre",)
                 log.append(f"base map drawn as centrelines (paired lines {pf:.0%}): fitting to road centrelines")
-        for h in hyps[:4]:
+        for h in hyps[:6]:
             tried += 1
             bnds = frame_bounds(h["H"], ir.frame_w, ir.base_pts)
             res_modes = []
@@ -406,6 +482,10 @@ def georeference(R, ir, log=None, hints=None, progress=None):
                     continue
                 tree = cKDTree(Q)
                 H, inl, med, d = icp(ir.base_pts, h["H"], Q, tree)
+                if ir.kind == "pdf" and ir.scale_hint and not ir.is_schematic and \
+                        abs(decompose_similarity(H)[0] / h["s"] - 1) > 0.05:
+                    # a vector sheet states its scale: a free fit that wandered off it is held to it instead
+                    H, inl, med, d = icp(ir.base_pts, h["H"], Q, tree, scale=h["s"])
                 res_modes.append((inl, med, mode, H, Q, tree, d))
             if not res_modes:
                 continue
@@ -413,9 +493,19 @@ def georeference(R, ir, log=None, hints=None, progress=None):
             # pose sanity: ICP should not wander far from the anchor
             drift = np.hypot(*(apply(H, ir.base_pts[::97]) - apply(h["H"], ir.base_pts[::97])).T).mean()
             lc = label_consistency(R, obs, H)
-            score = inl * (1.0 if drift < 60 else 0.5) + 0.6 * lc + 0.01 * h["nlab"]
+            ac = label_consistency(R, obs, H, directional=True)
+            score = inl * (1.0 if drift < 60 else 0.5) + 0.6 * lc + 0.3 * ac + 0.04 * min(h["nlab"], 6)
+            if ir.kind == "pdf" and ir.scale_hint and ir.unit_m and not ir.is_schematic:
+                # the stated scale is the prior; half- / double-size prints are the exception
+                if abs(decompose_similarity(H)[0] / (ir.unit_m * ir.scale_hint) - 1) > 0.05:
+                    score -= 0.2
+            if anchors:                                # how much of the reference the drawing covers resists clutter
+                score += 0.3 * reference_coverage(Q, H, ir)
+            ge = geo_error(H, anchors)
+            if ge is not None:                         # a written coordinate is strong evidence when it agrees closely
+                score += 0.6 * math.exp(-ge / 25.0) - (0.6 if ge > 200 else 0.0)
             cand = dict(H=H, H_anchor=h["H"], inl=inl, med=med, mode=mode, hyp=h, score=score, Q=Q, tree=tree, d=d,
-                        area=(cx, cy), drift=drift, lc=lc)
+                        area=(cx, cy), drift=drift, lc=lc, ac=ac)
             if best is None or cand["score"] > best["score"]:
                 best = cand
         if best is not None and best["inl"] > 0.55 and best["lc"] >= 0.7 and best["hyp"]["nlab"] >= 3:
@@ -461,6 +551,9 @@ def georeference(R, ir, log=None, hints=None, progress=None):
         log.append(f"scale held at the stated 1:{ir.scale_hint}")
     log.append(f"self-check: {best['lc']:.0%} of matched street labels sit on their street under the final pose")
     lc_ok = best["lc"] >= (0.6 if len(obs) >= 4 else 0.5)
+    ge0 = geo_error(best["H"], anchors)
+    if ge0 is not None and ge0 < 25 and best["lc"] >= 0.4:
+        lc_ok = True                                   # a written coordinate agrees closely: that outranks stray labels
     # Inliers measure how much of the DRAWING fits the reference; base maps full of parcel lines, notes and other
     # linework the reference doesn't have score low even when the fit is right. Coverage measures how much of the
     # REFERENCE inside the sheet is matched by the drawing: clutter doesn't lower it, a wrong pose does.
@@ -468,6 +561,22 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     fit = max(best["inl"], cov)
     log.append(f"fit: {best['inl']:.0%} of the drawing's linework and {cov:.0%} of the reference roads inside the sheet agree")
     status = "located" if (fit >= 0.35 and best["hyp"]["nlab"] >= 2 and lc_ok) else "uncertain"
+    ac = label_consistency(R, obs, best["H"], directional=True)
+    if len(obs) >= 2 and ac < 0.5:
+        status = "uncertain"
+        log.append(f"direction check: only {ac:.0%} of the street labels run along their street")
+    sc_ok = stated_scale_ok(ir, best["H"])
+    if sc_ok is False:
+        status = "uncertain"
+        log.append(f"scale check: the fit gives 1:{decompose_similarity(best['H'])[0] / ir.unit_m:.0f}, but the sheet "
+                   f"states 1:{ir.scale_hint}")
+    ge = geo_error(best["H"], anchors)
+    if ge is not None:
+        log.append(f"lat/long check: the written coordinates sit {ge:.0f} m from where the pose puts them")
+        if ge > 150:
+            status = "uncertain"
+    if best["hyp"]["nlab"] < 3 and (ge is None or ge > 80) and status == "located" and best["lc"] < 0.99:
+        status = "uncertain"
     return dict(status=status, H=best["H"], H_sim=H_sim, model=model, inlier_frac=best["inl"], median_resid=best["med"],
                 coverage=cov, fit_quality=fit,
                 labels_agreeing=best["hyp"]["nlab"], labels_matched=len(obs), mode=best["mode"], label_consistency=best["lc"],

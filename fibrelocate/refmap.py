@@ -189,7 +189,12 @@ class RefMap:
         if not q or len(q) < 4:
             return []
         res = process.extract(q, self.street_names, scorer=fuzz.ratio, limit=limit, score_cutoff=cutoff)
-        return [(name, score) for name, score, _ in res]
+        out = {name: score for name, score, _ in res}
+        if self.region == "us":                 # "N Picadilly Rd" on the sheet, plain "Picadilly Road" in TIGER
+            m = re.match(r"^(NORTH|SOUTH|EAST|WEST|NORTHEAST|NORTHWEST|SOUTHEAST|SOUTHWEST) (.{4,})$", q)
+            if m and len(m.group(2).split()) >= 2 and m.group(2) in self.name_to_iids:
+                out[m.group(2)] = max(out.get(m.group(2), 0), 96.0)
+        return sorted(out.items(), key=lambda kv: -kv[1])[:limit]
 
     def match_place(self, text: str, limit: int = 3, cutoff: float = 88):
         qs = place_queries_us(text) if self.region == "us" else [norm_name(text)]

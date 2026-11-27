@@ -57,6 +57,7 @@ class SheetIR:
     notes: list = field(default_factory=list)
     timings: dict = field(default_factory=dict)
     image: np.ndarray | None = None
+    geo_points: list = field(default_factory=list)   # lat/long written on the sheet: dict(x, y (W), lat, lon)
     preview: np.ndarray | None = None        # RGB preview of the sheet for the UI
     A_prev2w: np.ndarray | None = None       # preview pixel -> W
     page: int = 0
@@ -104,6 +105,14 @@ def _title_info(panel_texts):
                         break
             if scale:
                 break
+    if scale is None:                      # US civil sheets write 1" = 50' as "1:50" (a metric 1:50 is never a street plan)
+        said = any(re.search(r"SCALE|HORIZ", s, re.I) for s in lines)
+        for s in lines:
+            if re.search(r"SCALE|HORIZ", s, re.I) or (said and re.fullmatch(r"\s*1\s*:\s*\d{2}\s*", s)):
+                m = re.search(r"(?<![\d/.:])1\s*:\s*(\d{2})(?![\d/:])", s)
+                if m and 10 <= int(m.group(1)) <= 99:
+                    scale = int(m.group(1)) * 12
+                    break
     joined = " ".join(lines).upper()
     schem = ("SCHEMATIC" in joined) or ("NOT TO SCALE" in joined) or ("N.T.S" in joined) or \
         bool(re.search(r"\bNTS\b", joined))
@@ -113,6 +122,38 @@ def _title_info(panel_texts):
 # ---------------------------------------------------------------------------
 # OCR for rasters
 # ---------------------------------------------------------------------------
+LAT_RE = re.compile(r"\bLAT(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,2}\.\d{4,})", re.I)
+LON_RE = re.compile(r"\bLONG?(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,3}\.\d{4,})", re.I)
+PAIR_RE = re.compile(r"(?<![\d.])(-?\d{1,2}\.\d{4,})\s*[,/ ]\s*(-?\d{1,3}\.\d{4,})(?![\d.])")
+
+
+def geo_points(texts):
+    """Latitude / longitude written on the sheet, with where they are written (W units).
+    Callouts give 'LAT: 39.798147' / 'LONG: -104.734198' on separate lines, or '39.7778,-104.7692'."""
+    out = []
+    used = set()
+    for i, t in enumerate(texts):
+        m = PAIR_RE.search(t.text)
+        if m:
+            out.append(dict(x=t.cx, y=t.cy, lat=float(m.group(1)), lon=float(m.group(2)), size=t.size))
+            used.add(i)
+    lats = [(i, t, float(m.group(1))) for i, t in enumerate(texts) if i not in used and (m := LAT_RE.search(t.text))]
+    lons = [(i, t, float(m.group(1))) for i, t in enumerate(texts) if i not in used and (m := LON_RE.search(t.text))]
+    for i, t, la in lats:
+        if i in [j for j, _, _ in lons]:          # both on one line
+            lo = [v for j, _, v in lons if j == i][0]
+            out.append(dict(x=t.cx, y=t.cy, lat=la, lon=lo, size=t.size))
+            continue
+        best = None
+        for j, u, lo in lons:
+            d = math.hypot(u.cx - t.cx, u.cy - t.cy)
+            if d < 6 * max(t.size, u.size) and (best is None or d < best[0]):
+                best = (d, u, lo)
+        if best:
+            out.append(dict(x=(t.cx + best[1].cx) / 2, y=(t.cy + best[1].cy) / 2, lat=la, lon=best[2], size=t.size))
+    return [g for g in out if 0 < abs(g["lat"]) <= 85 and 0 < abs(g["lon"]) <= 180]
+
+
 def _clean(s):
     s = re.sub(r"[^A-Za-z0-9 '/&().:-]", "", s)
     return re.sub(r"\s+", " ", s).strip()
@@ -511,8 +552,13 @@ def _inside(quad, x, y):
     return quad is not None and cv2.pointPolygonTest(quad.reshape(-1, 1, 2), (float(x), float(y)), False) >= 0
 
 
-def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, timings):
+def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, timings, img_vec=None):
+    """img_vec: the same page rendered without its embedded pictures (aerial photo backdrops). When given, all the
+    vision runs on it; `img` stays the preview."""
     t0 = time.time()
+    img_show = img
+    if img_vec is not None:
+        img = img_vec
     img_wb, paper = vision.white_balance(img)
     frame, panel = vision.find_frame_panel(img)
     fmask = vision.quad_mask(img.shape, frame, shrink_px=int(1.0 * px_mm))
@@ -533,6 +579,8 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
     timings["text"] = time.time() - t0
     t0 = time.time()
     title_lines, scale, schem = _title_info(panel_texts)
+    if scale is None:                      # title panel not found or scale written elsewhere: look over the whole sheet
+        _, scale, _ = _title_info(texts_all if have_text_layer else map_texts + panel_texts)
     legend = vision.parse_legend(img_wb, panel, panel_texts, px_mm)
     symbols = vision.detect_symbols(img_wb, fmask, legend, px_mm, gray_mode=gray_mode)
     timings["symbols"] = time.time() - t0
@@ -577,7 +625,10 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
     ir = SheetIR(kind=kind, A_w2dcs=A_w2dcs, dcs=dcs, map_texts=map_texts, panel_texts=panel_texts,
                  title_lines=title_lines, legend=legend, symbols=syms, routes=rts, base_pts=base_w, frame_w=frame_w,
                  unit_m=1.0 / px_mm / 1000.0, scale_hint=scale, is_schematic=schem, gray=gray_mode, timings=timings,
-                 image=img)
+                 image=img_show)
+    ir.geo_points = geo_points(map_texts + panel_texts)
+    if img_vec is not None:
+        ir.notes.append("Aerial photo backdrop ignored when reading the linework.")
     if gray_mode:
         ir.notes.append("Greyscale image: symbols matched on shape only; cable routes not separable by colour.")
     if not legend:
@@ -617,18 +668,41 @@ def read_pdf(path, dpi=200, page_no=0):
             s = "".join(sp["text"] for sp in l["spans"]).strip()
             if not s:
                 continue
-            x0, y0, x1, y1 = [v * f for v in l["bbox"]]
-            dx, dy = l["dir"]
+            bb, (dx, dy) = l["bbox"], l["dir"]
+            if page.rotation:                   # text geometry comes unrotated; the render is rotated
+                r_ = fitz.Rect(bb) * page.rotation_matrix
+                bb = (r_.x0, r_.y0, r_.x1, r_.y1)
+                v_ = fitz.Point(dx, dy) * fitz.Matrix(page.rotation)
+                dx, dy = v_.x, v_.y
+            x0, y0, x1, y1 = [v * f for v in bb]
             ang = math.atan2(-dy, dx)
             size = max(sp["size"] for sp in l["spans"]) * f * 0.75
             c, s_ = abs(dx), abs(dy)
             w, h = x1 - x0, y1 - y0
             L = (w - size * s_) / max(c, 1e-3) if c >= s_ else (h - size * c) / max(s_, 1e-3)
             texts.append(Text(s, (x0 + x1) / 2, (y0 + y1) / 2, ang, size, max(L, size), x0, y0, x1, y1, 100.0, "pdf"))
+    img_vec = None
+    try:
+        pic = sum(max(0, (b[2] - b[0])) * max(0, (b[3] - b[1])) for b in (i["bbox"] for i in page.get_image_info()))
+        if pic > 0.15 * page.rect.width * page.rect.height:      # an aerial photo backdrop: read the vectors alone
+            d2 = fitz.open()
+            d2.insert_pdf(doc, from_page=page_no, to_page=page_no)
+            p2 = d2[0]
+            p2.add_redact_annot(p2.rect)
+            p2.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                                text=fitz.PDF_REDACT_TEXT_NONE)
+            pv = p2.get_pixmap(dpi=dpi, alpha=False)
+            if (pv.w, pv.h) == (pix.w, pix.h):
+                img_vec = np.frombuffer(pv.samples, np.uint8).reshape(pv.h, pv.w, pv.n)[:, :, :3].copy()
+                # a scanned sheet is one big picture: with it removed nothing is left, so keep the picture
+                if (img_vec[::4, ::4].min(2) < 200).mean() < 0.004:
+                    img_vec = None
+    except Exception:
+        img_vec = None
     timings["load"] = time.time() - t0
     H_mm = page.rect.height / 72 * 25.4
     A = np.array([[1 / px_mm, 0, 0], [0, 1 / px_mm, H_mm], [0, 0, 1.0]])   # W(px, y-up) -> sheet mm
-    ir = _raster_common(img, texts, px_mm, "pdf", A, "sheet_mm", True, timings)
+    ir = _raster_common(img, texts, px_mm, "pdf", A, "sheet_mm", True, timings, img_vec=img_vec)
     ir.page, ir.n_pages = page_no, len(doc)
     return make_preview(ir)
 
