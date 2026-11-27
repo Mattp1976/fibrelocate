@@ -159,6 +159,20 @@ def geo_points(texts):
                 best = (d, u, lo)
         if best:
             out.append(dict(x=(t.cx + best[1].cx) / 2, y=(t.cy + best[1].cy) / 2, lat=la, lon=best[2], size=t.size))
+    # bare pairs on two lines beside a "GPS" tag: "35.177055" over "-80.817055"
+    bare = [(i, t, float(t.text.strip().rstrip("\u00b0"))) for i, t in enumerate(texts)
+            if i not in used and re.fullmatch(r"\s*-?\d{1,3}\.\d{5,}\u00b0?\s*", t.text)]
+    taken = set()
+    for i, t, a in bare:
+        a = abs(a)                                     # OCR sometimes reads a stray mark as a minus sign
+        if i in taken or not (0 < a <= 85):
+            continue
+        cands = [(math.hypot(u.cx - t.cx, u.cy - t.cy), j, u, b) for j, u, b in bare
+                 if j != i and j not in taken and b < 0 and abs(b) > 20 and math.hypot(u.cx - t.cx, u.cy - t.cy) < 3.5 * t.size]
+        if cands:
+            _, j, u, b = min(cands)
+            taken.update((i, j))
+            out.append(dict(x=(t.cx + u.cx) / 2, y=(t.cy + u.cy) / 2, lat=a, lon=b, size=t.size))
     return [g for g in out if 0 < abs(g["lat"]) <= 85 and 0 < abs(g["lon"]) <= 180]
 
 
@@ -683,6 +697,7 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
                 t.u, t.v = t.cx, t.cy
                 t.cx, t.cy = t.cx, -t.cy
             ir.map_texts = ir.map_texts + new
+            ir.geo_points = geo_points(ir.map_texts)      # coordinates lettered beside handholes are read too
             ir.notes.append("Street names on this sheet are drawn, not typed: read by OCR.")
             return len(new)
         ir.ocr_map = _ocr_map

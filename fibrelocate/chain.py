@@ -143,7 +143,7 @@ def _inliers(X, tree, tol=3.0):
     return float(np.isfinite(d).mean())
 
 
-def place_from(R, placed, st, log=None, side_placed=None):
+def place_from(R, placed, st, log=None, side_placed=None, fixed_along=False):
     """Try to place sheet `st` from its placed neighbour. Returns dict(H, inl, cov, lc, ...) or None.
 
     The match-line labels sit at fixed places on the paper, while each sheet's view is turned to follow the road,
@@ -195,12 +195,12 @@ def place_from(R, placed, st, log=None, side_placed=None):
                 sl = np.arange(-54.0, 54.1, 6.0)
                 ss = [_inliers(X1 + a * n_j, tree) for a in sl]
                 ka = int(np.argmax(ss))
-                if ss[ka] > ss[len(sl) // 2] + 0.04:
+                if not fixed_along and ss[ka] > ss[len(sl) // 2] + 0.04:
                     H1 = similarity(s, psi, H1[:2, 2] + sl[ka] * n_j)
                 H2, inl, med, d = locate.icp(st["base_pts"], H1, Q, tree, iters=12, schedule=(5, 4, 3, 2.5), scale=s)
                 slide = float(np.hypot(*(apply(H2, [mj["p"]])[0] - apply(H1, [mj["p"]])[0])))
                 turn = abs(math.degrees(math.remainder(decompose_similarity(H2)[1] - psi, 2 * math.pi)))
-                if slide > 12 or turn > 5:
+                if slide > (3 if fixed_along else 12) or turn > 5:
                     H2, inl = H1, float(sc[k])
                 cov = locate.reference_coverage(Q, H2, _Lite(st))
                 score = inl + 0.5 * cov
@@ -232,7 +232,7 @@ def place_from(R, placed, st, log=None, side_placed=None):
                 # direction of the street at that point against the label's own direction: a label lying along
                 # the street it names
                 shifts.append(v)
-        if shifts:
+        if shifts and not fixed_along:
             v = np.median(np.array(shifts), 0)
             H2 = H.copy()
             H2[:2, 2] += v
@@ -392,4 +392,117 @@ def solve_set(R, irs, results, rerun, log=None):
             st.update(H=np.array(res2["H_w_to_world"]), placed_by="adjoining sheet, then its own street names")
         else:
             st["chain_only"] = True
+    # 4. coordinates printed beside a handhole pin a strip sheet along its road better than anything else on it
+    nxt = prepare(states)
+    for st, ir in zip(states, irs):
+        if st["H"] is None or st["status"] != "located":
+            continue
+        anchors = locate.geo_anchors(R, ir)
+        ms = [m for m in st["matchlines"] if m["side"] == nxt]
+        if not anchors or not ms:
+            continue
+        H = st["H"]
+        psi = decompose_similarity(H)[1]
+        n_w = np.array([[math.cos(psi), -math.sin(psi)], [math.sin(psi), math.cos(psi)]]) @ ms[0]["n"]
+        v = np.median([b - apply(H, [a])[0] for a, b in anchors], axis=0)
+        along = float(np.dot(v, n_w))
+        if abs(along) < 120:
+            H2 = H.copy()
+            H2[:2, 2] += along * n_w
+            st.update(H=H2, snapped_to_coords_m=round(abs(along), 1))
+            log.append(f"sheet {st['page'] + 1}: moved {abs(along):.0f} m along the road onto the coordinates printed on it")
     return states
+
+
+# ---------------------------------------------------------------------------
+# stationing: the distance in feet written along the route ("238+55" = 23,855 ft)
+# ---------------------------------------------------------------------------
+STA = re.compile(r"^\s*(\d{1,4})\s*\+\s*(\d{2})(?:\.\d+)?\s*$")
+STA_OCR = re.compile(r"^\s*(\d{3,4})(\d{2})\s*$")          # OCR often drops the plus sign: "11940"
+
+
+def station_fit(st, s, units_per_ft=0.3048):
+    """Stationing along a strip sheet as a line: station_ft = sigma * k * x + b (x = W coordinate along the strip).
+    The slope's size is known from the scale, so two agreeing labels are enough. Returns dict or None."""
+    k = s / units_per_ft                                   # feet per W unit
+    C = []
+    for t in st["texts"]:
+        m = STA.match(t.text) or STA_OCR.match(t.text)
+        if m:
+            C.append((float(t.cx), float(int(m.group(1)) * 100 + int(m.group(2)))))
+    if len(C) < 2:
+        return None
+    X = np.array([c[0] for c in C])
+    S = np.array([c[1] for c in C])
+    best = None
+    for sigma in (1.0, -1.0):
+        B = S - sigma * k * X
+        for b in B:
+            inl = np.abs(B - b) < 15.0
+            if best is None or inl.sum() > best[0]:
+                best = (int(inl.sum()), sigma, float(np.median(B[inl])))
+    if best[0] < 2:
+        return None
+    return dict(n=best[0], sigma=best[1], b=best[2], k=k)
+
+
+def station_at(fit, x):
+    return fit["sigma"] * fit["k"] * x + fit["b"]
+
+
+def rechain_by_station(R, states, s, start, nxt, anchors=None, log=None):
+    """Place a run of strip sheets outward from `start` (already placed), stepping by the stationing written on
+    the sheets: the gap between two sheets is the difference between the stations at their match lines, so each
+    step is as good as the drawing's own measurements. `anchors`: {index: [(W point, world point)]} printed
+    coordinates to snap to, along the road only. Returns indices placed."""
+    log = log if log is not None else []
+    fits = [station_fit(st, s) if st.get("texts") is not None and len(st.get("base_pts", [])) else None for st in states]
+    placed = [start]
+
+    def snap(i):
+        if not anchors or i not in anchors or states[i]["H"] is None:
+            return
+        H = states[i]["H"]
+        psi = decompose_similarity(H)[1]
+        ms = [m for m in states[i]["matchlines"] if m["side"] == nxt]
+        if not ms:
+            return
+        n_w = np.array([[math.cos(psi), -math.sin(psi)], [math.sin(psi), math.cos(psi)]]) @ ms[0]["n"]
+        v = np.median([b - apply(H, [a])[0] for a, b in anchors[i]], axis=0)
+        H2 = H.copy()
+        H2[:2, 2] += np.dot(v, n_w) * n_w                  # along the road only: the label sits beside its handhole
+        states[i]["H"] = H2
+        states[i]["snapped_to_coords"] = True
+
+    snap(start)
+    for direction in (1, -1):
+        i = start
+        while 0 <= i + direction < len(states):
+            j = i + direction
+            a, b = states[i], states[j]
+            if b.get("non_plan") or not b["matchlines"] or not len(b.get("base_pts", [])):
+                break
+            side = nxt if direction == 1 else OPPOSITE[nxt]
+            gap = None
+            if fits[i] and fits[j]:
+                ma = [m for m in a["matchlines"] if m["side"] == side]
+                mb = [m for m in b["matchlines"] if m["side"] == OPPOSITE[side]]
+                if ma and mb:
+                    d_ft = station_at(fits[j], mb[0]["p"][0]) - station_at(fits[i], ma[0]["p"][0])
+                    # stations rise or fall along the paper; the ground between the sheets is the unsigned sense
+                    # that points away from sheet a
+                    sense = fits[i]["sigma"] * (1.0 if side == "R" else -1.0)
+                    gap = sense * d_ft * 0.3048
+                    if abs(gap) > 120:                     # a station equation or a misread: fall back
+                        gap = None
+            a2 = dict(a, _gap=gap if gap is not None else a.get("_gap", 0.0))
+            c = place_from(R, a2, b, side_placed=side, fixed_along=gap is not None)
+            if c is None or max(c["inl"], c["cov"]) < 0.3:
+                log.append(f"sheet {b['page'] + 1}: stationing step from sheet {a['page'] + 1} did not fit the road")
+                break
+            b.update(H=c["H"], status="located", placed_by="adjoining sheet and stationing" if gap is not None
+                     else "adjoining sheet", station_gap_m=gap)
+            snap(j)
+            placed.append(j)
+            i = j
+    return placed

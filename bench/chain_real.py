@@ -86,6 +86,8 @@ def main():
             lon, lat = T.transform(c[0], c[1])
             sc, psi, _ = decompose_similarity(st["H"])
             from fibrelocate import locate as _lc
+            from fibrelocate import readers as _rd
+            ir.geo_points = _rd.geo_points(ir.map_texts)       # printed coordinates, used here only to measure
             ge = _lc.geo_error(st["H"], _lc.geo_anchors(R, ir))
             obs = _lc.street_observations(R, ir.map_texts)
             lcv = _lc.label_consistency(R, obs, st["H"]) if obs else None
@@ -95,6 +97,8 @@ def main():
                   + ("  (no street names of its own to confirm)" if st.get("chain_only") else ""))
         else:
             print(f"  sheet {ir.page + 1}: {st['status']}")
+    pickle.dump([dict(page=s["page"], H=s["H"], status=s["status"], placed_by=s.get("placed_by"), geo_err=s.get("geo_err"))
+                 for s in states], open(os.path.join(out, "final.pkl"), "wb"))
     placed = [s["page"] + 1 for s in states if s["status"] == "located"]
     print("placed after the set pass:", len(placed), "of", len(states))
     for s in states:
