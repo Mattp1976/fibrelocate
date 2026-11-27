@@ -8,6 +8,7 @@ for PDFs, pixels for scans, drawing units for DXF) so results can be reported th
 from __future__ import annotations
 
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -552,7 +553,7 @@ def _inside(quad, x, y):
     return quad is not None and cv2.pointPolygonTest(quad.reshape(-1, 1, 2), (float(x), float(y)), False) >= 0
 
 
-def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, timings, img_vec=None):
+def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, timings, img_vec=None, legend_fallback=None):
     """img_vec: the same page rendered without its embedded pictures (aerial photo backdrops). When given, all the
     vision runs on it; `img` stays the preview."""
     t0 = time.time()
@@ -582,10 +583,39 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
     if scale is None:                      # title panel not found or scale written elsewhere: look over the whole sheet
         _, scale, _ = _title_info(texts_all if have_text_layer else map_texts + panel_texts)
     legend = vision.parse_legend(img_wb, panel, panel_texts, px_mm)
+    from_set = False
+    if not [e for e in legend if e.type] and legend_fallback is not None:
+        ext = legend_fallback()
+        if ext:
+            legend, from_set = ext, True
     symbols = vision.detect_symbols(img_wb, fmask, legend, px_mm, gray_mode=gray_mode)
+    if from_set and have_text_layer:
+        # symbols learned from a legend sheet are small outlines: a hit inside a piece of text is a letter (O, 0, D)
+        def in_text(d):
+            return any(t.x0 - 2 <= d["u"] <= t.x1 + 2 and t.y0 - 2 <= d["v"] <= t.y1 + 2 for t in texts_all)
+        symbols = [d for d in symbols if not in_text(d)]
     timings["symbols"] = time.time() - t0
     t0 = time.time()
     routes = vision.extract_routes(img_wb, fmask, legend, symbols, px_mm, gray_mode=gray_mode)
+    if from_set and have_text_layer and routes:
+        # callout tables are often drawn in the cable's colour: a traced line that runs through text is table ruling
+        tm = np.zeros(img.shape[:2], np.uint8)
+        pad = int(1.2 * px_mm)
+        for t in texts_all:
+            if len(t.text.strip()) >= 2:
+                cv2.rectangle(tm, (int(t.x0) - pad, int(t.y0) - pad), (int(t.x1) + pad, int(t.y1) + pad), 1, -1)
+        kept = []
+        for r in routes:
+            px = np.asarray(r["pix"])
+            # sample along the polyline, not just its vertices
+            seg = np.diff(px, axis=0)
+            n = np.maximum(1, (np.hypot(seg[:, 0], seg[:, 1]) / (2 * px_mm)).astype(int))
+            pts = np.vstack([px[i] + np.linspace(0, 1, k + 1)[:, None] * seg[i] for i, k in enumerate(n)]) if len(seg) else px
+            u = np.clip(pts[:, 0].astype(int), 0, tm.shape[1] - 1)
+            v = np.clip(pts[:, 1].astype(int), 0, tm.shape[0] - 1)
+            if tm[v, u].mean() < 0.3:
+                kept.append(r)
+        routes = kept
     route_texts = []
     if not have_text_layer and routes:              # scans: read the quantities written along the routes
         t1 = time.time()
@@ -631,6 +661,8 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
         ir.notes.append("Aerial photo backdrop ignored when reading the linework.")
     if gray_mode:
         ir.notes.append("Greyscale image: symbols matched on shape only; cable routes not separable by colour.")
+    if from_set:
+        ir.notes.append("Symbols learned from the legend sheet in this drawing set.")
     if not legend:
         ir.notes.append("No legend found on the sheet.")
     return ir
@@ -652,16 +684,8 @@ def make_preview(ir, max_w=1800):
     return ir
 
 
-def read_pdf(path, dpi=200, page_no=0):
+def _pdf_texts(page, f):
     import pymupdf as fitz
-    timings = {}
-    t0 = time.time()
-    doc = fitz.open(path)
-    page = doc[page_no]
-    pix = page.get_pixmap(dpi=dpi, alpha=False)
-    img = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, pix.n)[:, :, :3].copy()
-    f = pix.w / page.rect.width                 # px per pt
-    px_mm = f * 72 / 25.4
     texts = []
     for b in page.get_text("dict")["blocks"]:
         for l in b.get("lines", []):
@@ -681,6 +705,52 @@ def read_pdf(path, dpi=200, page_no=0):
             w, h = x1 - x0, y1 - y0
             L = (w - size * s_) / max(c, 1e-3) if c >= s_ else (h - size * c) / max(s_, 1e-3)
             texts.append(Text(s, (x0 + x1) / 2, (y0 + y1) / 2, ang, size, max(L, size), x0, y0, x1, y1, 100.0, "pdf"))
+    return texts
+
+
+_SET_LEGENDS = {}
+
+
+def set_legend(path, dpi=200, skip_page=None):
+    """Legend from the design pack's own legend sheet (or cover-sheet legend box), for plan sheets that carry none."""
+    import pymupdf as fitz
+    key = (os.path.abspath(path), os.path.getmtime(path))
+    if key in _SET_LEGENDS:
+        return _SET_LEGENDS[key]
+    best = []
+    try:
+        doc = fitz.open(path)
+        cands = [i for i in range(min(len(doc), 40)) if "LEGEND" in doc[i].get_text().upper()]
+        # a sheet titled as a legend first, then the rest
+        cands.sort(key=lambda i: 0 if re.search(r"SYMBOL|LEGEND\s*(SHEET|/)", doc[i].get_text().upper()) else 1)
+        for i in cands[:4]:
+            page = doc[i]
+            pix = page.get_pixmap(dpi=dpi, alpha=False)
+            img = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, pix.n)[:, :, :3].copy()
+            f = pix.w / page.rect.width
+            img_wb, _ = vision.white_balance(img)
+            ent = vision.parse_legend_sheet(img_wb, _pdf_texts(page, f), f * 72 / 25.4)
+            if len(ent) > len(best):
+                best = ent
+            if len(best) >= 4:
+                break
+    except Exception:
+        best = []
+    _SET_LEGENDS[key] = best
+    return best
+
+
+def read_pdf(path, dpi=200, page_no=0):
+    import pymupdf as fitz
+    timings = {}
+    t0 = time.time()
+    doc = fitz.open(path)
+    page = doc[page_no]
+    pix = page.get_pixmap(dpi=dpi, alpha=False)
+    img = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, pix.n)[:, :, :3].copy()
+    f = pix.w / page.rect.width                 # px per pt
+    px_mm = f * 72 / 25.4
+    texts = _pdf_texts(page, f)
     img_vec = None
     try:
         pic = sum(max(0, (b[2] - b[0])) * max(0, (b[3] - b[1])) for b in (i["bbox"] for i in page.get_image_info()))
@@ -702,7 +772,8 @@ def read_pdf(path, dpi=200, page_no=0):
     timings["load"] = time.time() - t0
     H_mm = page.rect.height / 72 * 25.4
     A = np.array([[1 / px_mm, 0, 0], [0, 1 / px_mm, H_mm], [0, 0, 1.0]])   # W(px, y-up) -> sheet mm
-    ir = _raster_common(img, texts, px_mm, "pdf", A, "sheet_mm", True, timings, img_vec=img_vec)
+    ir = _raster_common(img, texts, px_mm, "pdf", A, "sheet_mm", True, timings, img_vec=img_vec,
+                        legend_fallback=(lambda: set_legend(path)) if len(doc) > 1 else None)
     ir.page, ir.n_pages = page_no, len(doc)
     return make_preview(ir)
 

@@ -141,6 +141,74 @@ def quad_mask(shape, quad, shrink_px=0):
 STOP_WORDS = ("CROWN", "COPYRIGHT", "OS DATA", "BASE MAPPING", "CLIENT", "PROJECT", "DRAWING", "SCALE", "ORDNANCE")
 
 
+def _legend_entry(img_wb, t, u0, u1, px_mm, mask=None, label=None, sheet=False, half=None):
+    """One legend row: the sample drawn between u0 and u1 (image px) on the text's line."""
+    half = 2.4 * px_mm if half is None else half
+    v0, v1 = int(t.cy - half), int(t.cy + half)
+    u0, v0 = max(int(u0), 0), max(v0, 0)
+    u1 = int(u1)
+    reg = img_wb[v0:v1, u0:u1]
+    if reg.size == 0:
+        return None
+    dev = (255 - reg.astype(np.int16)).max(2)
+    ink = dev > 60
+    if mask is not None:
+        ink &= mask[v0:v1, u0:u1] > 0
+    if sheet:                                   # the legend box's own ruled border crossing the row
+        ink[:, ink.mean(0) > 0.9] = False
+    if ink.sum() < 6:
+        return None
+    ys, xs = np.nonzero(ink)
+    bx0, bx1, by0, by1 = xs.min(), xs.max(), ys.min(), ys.max()
+    bw_, bh_ = bx1 - bx0 + 1, by1 - by0 + 1
+    kind = "line" if (bw_ > 3 * bh_ and bh_ < (3.0 if sheet else 1.4) * px_mm) else "point"
+    if sheet and kind == "point":
+        # several samples can share the row: keep the ink cluster nearest the label
+        cols = np.nonzero(ink.any(0))[0]
+        cut = np.nonzero(np.diff(cols) > 2.0 * px_mm)[0]
+        if len(cut):
+            keep = xs >= cols[cut[-1] + 1]
+            ink = ink & (np.arange(ink.shape[1])[None, :] >= cols[cut[-1] + 1])
+            ys, xs = ys[keep], xs[keep]
+            bx0, bx1, by0, by1 = xs.min(), xs.max(), ys.min(), ys.max()
+            bw_, bh_ = bx1 - bx0 + 1, by1 - by0 + 1
+        if not (1.2 * px_mm <= bw_ <= 9 * px_mm and 1.0 * px_mm <= bh_ <= 4.6 * px_mm):
+            return None                       # a ruled border or a run of unrelated ink, not a symbol
+    pad = 3
+    crop = reg[max(by0 - pad, 0):by1 + pad + 1, max(bx0 - pad, 0):bx1 + pad + 1].copy()
+    inkpix = reg[ink]
+    sat = inkpix.max(1).astype(int) - inkpix.min(1).astype(int)
+    colour = np.median(inkpix[sat > 40], 0) if (sat > 40).sum() > 5 else np.median(inkpix, 0)
+    chromatic = bool((sat > 40).mean() > 0.3)
+    dashed = False
+    gap_px = 0.0
+    if kind == "line":
+        # occupancy along the principal axis (robust to slight rotation of scans)
+        pts = np.c_[xs, ys].astype(float)
+        pts -= pts.mean(0)
+        ax = np.linalg.svd(pts, full_matrices=False)[2][0]
+        tproj = pts @ ax
+        nb = max(int(tproj.max() - tproj.min()), 1)
+        occ = np.histogram(tproj, bins=nb)[0] > 0
+        dashed = bool(occ.mean() < 0.85)
+        if dashed:
+            runs, cur = [], 0
+            for o in occ:
+                if not o:
+                    cur += 1
+                elif cur:
+                    runs.append(cur)
+                    cur = 0
+            gap_px = float(max(runs)) if runs else 0.0
+    text = (label if label is not None else t.text).strip()
+    if sheet:
+        return LegendEntry(label=text, kind=kind, type=classify_label(re.sub(r"\([^)]*\)", " ", text), kind),
+                           colour=colour.astype(np.float32), crop=crop, dashed=dashed, chromatic=chromatic,
+                           gap_px=gap_px if kind == "line" else 0.0)
+    return LegendEntry(label=text, kind=kind, type=classify_label(text, kind), colour=colour.astype(np.float32),
+                       crop=crop, dashed=dashed, chromatic=chromatic, gap_px=gap_px if kind == "line" else 0.0)
+
+
 def parse_legend(img_wb, panel_quad, panel_texts, px_mm):
     if panel_quad is None or not panel_texts:
         return []
@@ -162,52 +230,41 @@ def parse_legend(img_wb, panel_quad, panel_texts, px_mm):
         if entries and t.cy - prev > 14 * px_mm:
             break
         prev = t.cy
-        u1 = int(t.x0 - 0.8 * px_mm)
-        u0 = int(t.x0 - 16 * px_mm)
-        v0, v1 = int(t.cy - 2.4 * px_mm), int(t.cy + 2.4 * px_mm)
-        u0, v0 = max(u0, 0), max(v0, 0)
-        reg = img_wb[v0:v1, u0:u1]
-        if reg.size == 0:
+        e = _legend_entry(img_wb, t, t.x0 - 16 * px_mm, t.x0 - 0.8 * px_mm, px_mm, pmask)
+        if e is not None:
+            entries.append(e)
+    return entries
+
+
+# legend rows for other utilities and site furniture: never the fibre network's own kit
+OTHER_UTILITY = re.compile(r"\b(ELECTRIC|CABLE TV|CATV|TELCO|TELEPHONE|GAS|WATER|SEWER|STORM|TRANSFORMER|TRAFFIC|LIGHT|TREE|"
+                           r"SIGNS?|HYDRANT|CATCH BASIN|ANCHOR|GUY|BORE PIT|RAILROAD|FENCE|CULVERT|BRIDGE|POWER LINE|"
+                           r"DIRECTION|ACRONYM)\b", re.I)
+
+
+def parse_legend_sheet(img_wb, texts, px_mm):
+    """Legend that fills a sheet of its own (a design pack's 'SYMBOLOGY LEGEND' or a cover-sheet legend box):
+    every text that names network kit or a route, with the sample drawn to its left. Texts in image px."""
+    if not any(re.search(r"\bLEGEND\b", t.text.upper()) for t in texts):
+        return []
+    entries = []
+    for t in texts:
+        label = re.sub(r"^\s*=\s*", "", t.text).strip()
+        if len(label) < 3 or len(label) > 48 or ":" in label or re.match(r"TO\b", label, re.I) or OTHER_UTILITY.search(label):
             continue
-        m = pmask[v0:v1, u0:u1]
-        dev = (255 - reg.astype(np.int16)).max(2)
-        ink = (dev > 60) & (m > 0)
-        if ink.sum() < 6:
+        if classify_label(label, "point") is None and classify_label(label, "line") is None:
             continue
-        ys, xs = np.nonzero(ink)
-        bx0, bx1, by0, by1 = xs.min(), xs.max(), ys.min(), ys.max()
-        bw_, bh_ = bx1 - bx0 + 1, by1 - by0 + 1
-        kind = "line" if (bw_ > 3 * bh_ and bh_ < 1.4 * px_mm) else "point"
-        pad = 3
-        crop = reg[max(by0 - pad, 0):by1 + pad + 1, max(bx0 - pad, 0):bx1 + pad + 1].copy()
-        inkpix = reg[ink]
-        sat = inkpix.max(1).astype(int) - inkpix.min(1).astype(int)
-        colour = np.median(inkpix[sat > 40], 0) if (sat > 40).sum() > 5 else np.median(inkpix, 0)
-        chromatic = bool((sat > 40).mean() > 0.3)
-        dashed = False
-        if kind == "line":
-            # occupancy along the principal axis (robust to slight rotation of scans)
-            pts = np.c_[xs, ys].astype(float)
-            pts -= pts.mean(0)
-            ax = np.linalg.svd(pts, full_matrices=False)[2][0]
-            tproj = pts @ ax
-            nb = max(int(tproj.max() - tproj.min()), 1)
-            occ = np.histogram(tproj, bins=nb)[0] > 0
-            dashed = bool(occ.mean() < 0.85)
-            gap_px = 0.0
-            if dashed:
-                runs, cur = [], 0
-                for o in occ:
-                    if not o:
-                        cur += 1
-                    elif cur:
-                        runs.append(cur)
-                        cur = 0
-                gap_px = float(max(runs)) if runs else 0.0
-        typ = classify_label(t.text, kind)
-        entries.append(LegendEntry(label=t.text.strip(), kind=kind, type=typ, colour=colour.astype(np.float32),
-                                   crop=crop, dashed=dashed, chromatic=chromatic,
-                                   gap_px=gap_px if kind == "line" else 0.0))
+        rows = [abs(o.cy - t.cy) for o in texts if o is not t and abs(o.x0 - t.x0) < 3 * px_mm
+                and abs(o.cy - t.cy) > 0.3 * t.size]
+        half = min(2.4 * px_mm, 0.56 * min(rows)) if rows else 2.4 * px_mm    # closely set rows: stay on this one
+        # the sample sits between this text and whatever text is next on its left (short strings are tags drawn
+        # inside a line sample: HDPE, R/W, TV)
+        left = [o.x1 for o in texts if o is not t and o.x1 < t.x0 and o.y1 > t.cy - half and o.y0 < t.cy + half
+                and len(o.text.strip()) > 4]
+        u0 = max([t.x0 - 55 * px_mm] + [x + 0.5 * px_mm for x in left])
+        e = _legend_entry(img_wb, t, u0, t.x0 - 0.8 * px_mm, px_mm, None, label=label, sheet=True, half=half)
+        if e is not None and e.type is not None:
+            entries.append(e)
     return entries
 
 

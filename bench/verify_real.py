@@ -56,6 +56,14 @@ def main():
                     if 0 <= mid[0] < w and 0 <= mid[1] < h:
                         cv2.putText(img, str(name).split("|")[0][:28], tuple(int(v) for v in mid),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 200), 1, cv2.LINE_AA)
+        Ai = np.linalg.inv(ir.A_prev2w)
+        for r in ir.routes:                                        # what was detected, in green / blue
+            px = apply(Ai, np.asarray(r["coords"]))
+            cv2.polylines(img, [px.round().astype(np.int32)], False, (0, 160, 0) if r["type"] == "UG" else (200, 120, 0), 3)
+        for sy in ir.symbols:
+            u, v = apply(Ai, [[sy["x"], sy["y"]]])[0]
+            cv2.circle(img, (int(u), int(v)), 14, (255, 0, 255), 2)
+            cv2.putText(img, sy["type"], (int(u) + 14, int(v) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 255), 2)
         c = apply(H, [[w / 2, h / 2]])[0]
         lon, lat = R.to_wgs84.transform(c[0], c[1])
         row.update(lat=round(lat, 5), lon=round(lon, 5))
