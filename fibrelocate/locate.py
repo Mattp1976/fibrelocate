@@ -50,7 +50,10 @@ def _is_sheet_word(text):
     return classify_label(text, "point") is not None or classify_label(text, "line") is not None
 from .regions import US_STATES as _USS
 _US_STATE_NAMES = {v[1].upper(): k for k, v in _USS.items()}
-ID_LIKE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$", re.I)
+ID_LIKE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$|^[A-Z]{1,4}\d{0,3}-[A-Z]{0,2}\d{2,5}[A-Z]?$", re.I)     # "MH-204", "SC1-H011A"
+# construction notes on telecom drawings: never a street ("SPLICE POINT" ~ Price Point, "TEST STATION" ~ West Station)
+ANNOTATION = re.compile(r"\b(SPLICE|TEST STATION|PULL|REEL|COIL|SLACK|HAND ?HOLE|HH|CONDUIT|INNERDUCTS?|BORE|EXCAVATE|"
+                        r"INTERCEPT|FOC|MARKER|PEDESTAL|RISER)\b", re.I)
 
 
 def street_observations(R, texts):
@@ -60,7 +63,7 @@ def street_observations(R, texts):
             continue
         s = t.text.strip()
         letters = sum(c.isalpha() for c in s)
-        if letters < 4 or ID_LIKE.match(s) or NON_STREET.match(s) or (norm_name(s) or "") in SHEET_WORDS:
+        if letters < 4 or ID_LIKE.match(s) or NON_STREET.match(s) or ANNOTATION.search(s) or (norm_name(s) or "") in SHEET_WORDS:
             continue
         if R.region == "us" and (_US_STATE_NAMES.get(s.upper().strip(" .,")) or re.search(r"\b(COUNTY|PARISH|BOROUGH)\s*$", s, re.I)):
             continue                                   # title-block geography, not a street label

@@ -347,6 +347,8 @@ def _station_slider(states, nxt):
         if not ms:
             return None
         psi = decompose_similarity(Hj)[1]
+        if abs(math.remainder(psi - decompose_similarity(Hi)[1], 2 * math.pi)) > math.radians(50):
+            return None                                  # the route turns a corner at this join: no straight line across it
         nw = np.array([[math.cos(psi), -math.sin(psi)], [math.sin(psi), math.cos(psi)]]) @ np.asarray(ms[0]["n"], float)
         nw = nw / np.hypot(*nw)
         near = lambda M, ref: sorted(M, key=lambda m: abs(m[2] - ref))[:2]
@@ -379,7 +381,9 @@ def station_outliers(states, nxt, tol=25.0):
     ok = lambda i: 0 <= i < len(states) and states[i]["H"] is not None and states[i]["status"] == "located"
     res = {}
     for i in range(len(states) - 1):
-        if ok(i) and ok(i + 1) and marks[i] and marks[i + 1]:
+        if ok(i) and ok(i + 1) and marks[i] and marks[i + 1] and abs(math.remainder(
+                decompose_similarity(states[i]["H"])[1] - decompose_similarity(states[i + 1]["H"])[1], 2 * math.pi)) \
+                <= math.radians(50):
             # the two marks nearest each other in station: straight-line distance against the written one
             a, b = min(((a, b) for a in marks[i] for b in marks[i + 1]), key=lambda ab: abs(ab[0][2] - ab[1][2]))
             D = abs(a[2] - b[2]) * 0.3048
