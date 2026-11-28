@@ -363,8 +363,8 @@ def scale_candidates(ir, region="gb"):
         c = [base * ir.scale_hint]
         if ir.kind == "raster":                      # paper size assumed: allow other A-sizes
             c += [base * ir.scale_hint * f for f in (0.707, 1.414, 0.5, 2.0)]
-        else:                                        # a D-size plan printed half size (or the reverse)
-            c += [base * ir.scale_hint * f for f in (0.5, 2.0)]
+        # (A vector PDF is not tried at half or double its stated scale: dimensions written on real sheets showed
+        # the two Denver sets that "fitted" at half scale were drawn at the stated one, and wrongly placed.)
         if ir.scale_hint not in std:                 # unusual value: keep the standard set as fallback
             c += [base * N for N in std]
         return c
@@ -435,7 +435,7 @@ def stated_scale_ok(ir, H, tol=0.12):
     if not (ir.scale_hint and ir.unit_m) or ir.is_schematic or ir.kind == "dxf":
         return None
     r = decompose_similarity(H)[0] / (ir.unit_m * ir.scale_hint)
-    fs = (1.0,) if getattr(ir, "scale_locked", False) else (1.0, 2.0, 0.5) + ((0.707, 1.414) if ir.kind == "raster" else ())
+    fs = (1.0,) if (getattr(ir, "scale_locked", False) or ir.kind == "pdf") else (1.0, 2.0, 0.5, 0.707, 1.414)
     return min(abs(r / f - 1) for f in fs) < tol
 
 

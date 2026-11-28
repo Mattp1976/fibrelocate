@@ -129,11 +129,13 @@ def assemble(ir, geo, result):
     return result
 
 
-def result_from_pose(R, ir, H, model, notes=None, hints=None, cap_band=None, log=None):
+def result_from_pose(R, ir, H, model, notes=None, hints=None, cap_band=None, log=None, place_at=None):
     """A full result (kit, routes, spans, confidence) for a sheet whose pose came from outside its own locate
     step: placed from the adjoining sheet, or moved onto coordinates printed on it. The fit to the roads and the
     street-name check are measured for the pose as given; nothing is refitted.
-    cap_band: 'Low' caps every item's confidence band (a sheet with no street names of its own to confirm it)."""
+    cap_band: 'Low' caps every item's confidence band (a sheet with no street names of its own to confirm it).
+    place_at: build the kit, routes and spans at this pose instead (a kerb fit of H); the fit to the roads and the
+    street-name check are still the ones measured at H."""
     H = np.asarray(H, float)
     best = dict(inl=0.0, med=99.0, d=np.full(len(ir.base_pts), np.inf))
     if len(ir.base_pts) >= 50:
@@ -152,6 +154,8 @@ def result_from_pose(R, ir, H, model, notes=None, hints=None, cap_band=None, log
     lc = locate.label_consistency(R, obs, H) if obs else 0.0
     geo = dict(status="located", H=H, model=model, inlier_frac=best["inl"], median_resid=best["med"], resid=best["d"],
                labels_agreeing=int(round(lc * len(obs))), labels_matched=len(obs), label_consistency=lc)
+    if place_at is not None:
+        geo["H"] = np.asarray(place_at, float)
     result = dict(reader=ir.kind, page=ir.page, n_pages=ir.n_pages, notes=list(notes if notes is not None else ir.notes),
                   hints=list(hints or []), drawing_type="map-based", **region_info(R))
     assemble(ir, geo, result)
@@ -201,7 +205,264 @@ def region_info(R):
                 attribution=p["attribution"])
 
 
-def run_sheet(ir, R, hints=None, progress=None):
+# ---------------------------------------------------------------------------
+# fine placement against surveyed kerb lines (where a city publishes them)
+# ---------------------------------------------------------------------------
+KERB_MARGIN_M = 25.0            # kerbs are fetched for the sheet's footprint plus this much; the fit searches 15 m
+KERB_MODEL_SUFFIX = ", then fitted to surveyed kerb lines"
+ACCURACY_KERB_M = 0.5           # what we say for an accepted kerb fit; never tighter than the fit's own checks
+
+
+def kerb_enabled(kerb=None):
+    """Whether the kerb fit runs: the per-call value if given, else the FL_KERB environment variable (default on)."""
+    if kerb is not None:
+        return bool(kerb)
+    return os.environ.get("FL_KERB", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def kerb_sources_approved():
+    """Keys of the kerb layers the kerb fit may use (sources.KERBS). FL_KERB_SOURCES, comma separated; 'all' allows
+    every registered layer. Default: Madison only, the one layer tested on real drawings. Its licence is not stated
+    by the city, so it is for testing until that is confirmed."""
+    v = os.environ.get("FL_KERB_SOURCES", "WI-madison").strip()
+    if v.lower() == "all":
+        from . import sources as _s
+        return {e["key"] for e in _s.KERBS}
+    return {k.strip() for k in v.split(",") if k.strip()}
+
+
+def _kerb_timeout():
+    try:
+        return max(2.0, float(os.environ.get("FL_KERB_TIMEOUT", "20")))
+    except ValueError:
+        return 20.0
+
+
+def _fetch_kerbs(cands, bounds, epsg, timeout):
+    """Kerb points for a box from the first registered layer that answers, without ever raising and without
+    waiting much longer than `timeout`: (points, source entry, problem or None)."""
+    import threading
+    from . import sources
+    out = dict(Q=None, src=None, err=None)
+
+    def work():
+        for e in cands:
+            try:
+                Q = sources.fetch_kerbs(bounds, epsg, 0.1, source=e, timeout=timeout)
+            except Exception as ex:                     # network down, timeout, server error, bad answer
+                out["err"] = f"{type(ex).__name__}: {str(ex)[:120]}"
+                continue
+            if len(Q):
+                out.update(Q=Q, src=e)
+                return
+            out["err"] = out["err"] or "the kerb layer returned nothing for this area"
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(2.5 * timeout)                               # a layer answering in many slow pages is given up on
+    if t.is_alive():
+        return None, None, "the kerb data server took too long to answer"
+    return out["Q"], out["src"], (None if out["Q"] is not None else out["err"])
+
+
+def kerb_refine(ir, R, H, image=None, timeout=None, log=None):
+    """Fit a sheet placed by the street map (H: W -> reference grid) to a city's surveyed kerb lines.
+
+    Returns (H_refined or None, record). H_refined is given only when the kerb fit passed its own checks; in every
+    other case (no kerb layer here, nothing drawn to fit, the server did not answer, the fit was rejected) it is
+    None and the street-map pose stands. Never raises. record is what the result keeps:
+      looked (a kerb layer covers the sheet), used, why (plain words when not used), source / source_key /
+      source_url / licence / licence_note (from sources.py), moved_m, turned_deg, median_m, split_half_m, reasons.
+    image: the sheet render to take linework from when the reading has no photo-free render of its own."""
+    rec = dict(looked=False, used=False, why="no surveyed kerb lines are published for this area")
+    log = log if log is not None else []
+    try:
+        from . import sources, kerbfit
+        if R.region != "us" or H is None or ir.frame_w is None:
+            if R.region == "us" and H is not None:
+                rec["why"] = "the sheet has no plan frame to take a footprint from"
+            return None, rec
+        H = np.asarray(H, float)
+        rec["H_from"] = (H / H[2, 2]).tolist()            # the pose this answer is about
+        epsg = int(str(R.crs).split(":")[-1])
+        F = apply(H, ir.frame_w)
+        b = (float(F[:, 0].min() - KERB_MARGIN_M), float(F[:, 1].min() - KERB_MARGIN_M),
+             float(F[:, 0].max() + KERB_MARGIN_M), float(F[:, 1].max() + KERB_MARGIN_M))
+        lon, lat = R.to_wgs84.transform((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+        cands = sources.kerbs_for(lon, lat, R.meta.get("state"))
+        if not cands:
+            return None, rec
+        # Only kerb layers whose terms have been read and accepted are used. Several cities attach conditions
+        # ("not for engineering purposes", use limited by the publisher) or state no licence at all.
+        ok = kerb_sources_approved()
+        held = [e for e in cands if e["key"] not in ok]
+        cands = [e for e in cands if e["key"] in ok]
+        if not cands:
+            rec["why"] = ("kerb data exists here (" + ", ".join(e["name"] for e in held) + ") but is not switched on: "
+                          "its licence has not been confirmed")
+            return None, rec
+        rec["looked"] = True
+        img = ir.image_vec if getattr(ir, "image_vec", None) is not None else image
+        if img is None:
+            rec["why"] = "no render of this sheet's linework was available to fit to the kerbs"
+            return None, rec
+        if b[2] - b[0] > 3000 or b[3] - b[1] > 3000:      # an overview sheet: kerbs are not drawn at that scale
+            rec["why"] = "the sheet covers too large an area for a kerb fit"
+            return None, rec
+        t0 = time.time()
+        Q, src, err = _fetch_kerbs(cands, b, epsg, timeout or _kerb_timeout())
+        if src is not None:
+            rec.update(source=src["name"], source_key=src["key"], source_url=src["url"], licence=src.get("licence"),
+                       licence_note=f"Kerb lines: {src['name']} ({src['url']}). Licence: {src.get('licence') or 'not stated'}.")
+        if Q is None or len(Q) < 500:
+            rec["why"] = "the city's kerb layer has nothing under this sheet" if (Q is None and "returned nothing" in str(err)) \
+                else ("the city's kerb data server could not be reached or did not answer in time" if Q is None
+                      else "too little kerb data under this sheet")
+            log.append("kerb fit: " + rec["why"] + (f" ({err})" if err else ""))
+            return None, rec
+        P = kerbfit.kerb_points_from_render(img, ir.frame_w)
+        stated = ir.unit_m * ir.scale_hint if (ir.unit_m and ir.scale_hint) else None
+        Hk, st = kerbfit.fit(P, H, Q, scale=stated)
+        rec.update(moved_m=st.get("moved_m"), turned_deg=st.get("rot_deg"), median_m=st.get("median_m"),
+                   split_half_m=st.get("split_half_m"), reasons=list(st.get("reasons") or []),
+                   kerb_points=int(len(Q)), seconds=round(time.time() - t0, 1))
+        ok = bool(st.get("accepted")) and Hk is not None and np.all(np.isfinite(Hk))
+        log.append(f"kerb fit ({rec['source_key']}): {'accepted' if ok else 'rejected'}; moved {st.get('moved_m')} m, "
+                   f"median {st.get('median_m')} m, split-half {st.get('split_half_m')} m; {'; '.join(rec['reasons'])}")
+        if not ok:
+            rec["why"] = "the kerb fit did not pass its checks (" + ("; ".join(rec["reasons"]) or "no reason given") + ")"
+            return None, rec
+        Hk = np.asarray(Hk, float)
+        Hk = Hk / Hk[2, 2]
+        rec.update(used=True, why=None, H_street=(H / H[2, 2]).tolist(), H_w_to_world=Hk.tolist())
+        return Hk, rec
+    except Exception as ex:                             # whatever goes wrong here, the street-map pose stands
+        rec.update(used=False, why="the kerb fit could not be run")
+        log.append(f"kerb fit: could not be run ({type(ex).__name__}: {str(ex)[:160]})")
+        return None, rec
+
+
+def _same_H(a, b, tol=1e-3):
+    if a is None or b is None:
+        return False
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return bool(np.allclose(a / a[2, 2], b / b[2, 2], rtol=0, atol=tol))
+
+
+def kerb_claim_holds(result):
+    """True only if the result's pose is still the one the kerb fit produced. A sheet moved afterwards (by the
+    whole-set pass, by hand) keeps the record but loses the claim."""
+    k = result.get("kerb_fit") or {}
+    return bool(k.get("used")) and _same_H(k.get("H_w_to_world"), result.get("H_w_to_world"))
+
+
+def kerb_record_current(result):
+    """True if the result's kerb record (used or not) is about the pose the result has now."""
+    k = result.get("kerb_fit")
+    if not k:
+        return False
+    if k.get("used"):
+        return kerb_claim_holds(result)
+    return "H_from" not in k or _same_H(k.get("H_from"), result.get("H_w_to_world"))
+
+
+def _up(v, nd=2):
+    """Round a measured figure up, so nothing printed is tighter than what was measured."""
+    q = 10 ** nd
+    return math.ceil(float(v) * q - 1e-9) / q
+
+
+def describe_accuracy(result, low_conf=False):
+    """How a sheet was placed and how far to trust it, in plain words, for the app and the exports:
+    dict(method ('kerb' / 'street' / 'labels' / None), method_text, accuracy_text, detail, source, licence_note)."""
+    k = result.get("kerb_fit") or {}
+    st = result.get("status")
+    if result.get("H_w_to_world") is None and result.get("drawing_type") != "schematic" or st not in ("located", "uncertain"):
+        return None
+    if result.get("drawing_type") == "schematic":
+        return dict(method="labels", method_text="Placed from the place labels on it",
+                    accuracy_text="Expected accuracy: approximate only. A schematic is not a scaled plan.", detail=None)
+    out = dict(source=None, licence_note=None)
+    if kerb_claim_holds(result):
+        med, sh = k.get("median_m"), k.get("split_half_m")
+        worst = max([v for v in (med, sh) if v is not None], default=None)
+        out.update(method="kerb", source=k.get("source"), licence_note=k.get("licence_note"),
+                   method_text=f"Placed against surveyed kerb lines ({k.get('source')})")
+        bits = []
+        if k.get("moved_m") is not None:
+            bits.append(f"The kerb fit moved the sheet {_up(k['moved_m'], 1):.1f} m from "
+                        + ("where the whole-set check had put it." if k.get("after_set") else "its street-map position."))
+        if med is not None:
+            bits.append(f"Drawn kerbs sit {_up(med):.2f} m from the surveyed ones (middle value).")
+        if sh is not None:
+            bits.append(f"Halves of the sheet fitted separately agree to within {_up(sh):.2f} m.")
+        out["detail"] = " ".join(bits)
+        if worst is None or worst > ACCURACY_KERB_M:      # accepted on looser checks than we quote: say what was measured
+            out["accuracy_text"] = (f"Expected accuracy: about {_up(worst, 1):.1f} m." if worst is not None
+                                    else "Expected accuracy: a few metres.")
+        else:
+            out["accuracy_text"] = f"Expected accuracy: about {ACCURACY_KERB_M} m or better."
+        if st != "located":
+            out["accuracy_text"] = ("Position not confirmed: the street names did not check out, and a kerb fit only "
+                                    "holds if the sheet is in the right street. Check it against the map.")
+    else:
+        out.update(method="street", method_text="Placed from the street map only")
+        if k.get("used"):
+            why = "The sheet was moved after its kerb fit, so the kerb fit no longer applies."
+        elif k.get("looked"):
+            why = "Surveyed kerb lines were not used: " + (k.get("why") or "not available") + "."
+            out["source"], out["licence_note"] = k.get("source"), k.get("licence_note")
+        else:
+            why = "No surveyed kerb lines are published for this area." if k else None
+        out["detail"] = why
+        out["accuracy_text"] = "Expected accuracy: a few metres."
+        if st != "located":
+            out["accuracy_text"] = "Position not confirmed: the street names did not check out. Check it against the map."
+        elif low_conf:
+            out["accuracy_text"] = ("Position not confirmed by this sheet's own street names: a few metres at best. "
+                                    "Check it against the map.")
+    return out
+
+
+def refit_kerbs(R, ir, result, image=None, hints=None, kerb=None, allow=True):
+    """Run the kerb fit again on a finished result whose pose has changed since (the whole-set pass). Returns the
+    result to keep: rebuilt at the kerb-fitted pose when the fit is accepted, otherwise the same result with the
+    stale kerb claim replaced by what happened this time. With the kerb fit off, any stale claim is just dropped.
+    allow=False (a sheet placed from its neighbour only, or set aside): no fit is made, the claim is cleared."""
+    result.pop("placement_accuracy", None)
+    if str(result.get("model") or "").find(KERB_MODEL_SUFFIX) >= 0 and not kerb_claim_holds(result):
+        result["model"] = str(result["model"]).replace(KERB_MODEL_SUFFIX, "")
+    if not kerb_enabled(kerb):
+        result.pop("kerb_fit", None)
+        return result
+    if not allow or result.get("status") != "located" or result.get("H_w_to_world") is None or \
+            result.get("drawing_type") != "map-based":
+        if result.get("kerb_fit"):
+            result["kerb_fit"] = dict(looked=bool(result["kerb_fit"].get("looked")), used=False,
+                                      why="the sheet's position changed and was not confirmed, so no kerb fit was made")
+        result["placement_accuracy"] = describe_accuracy(result)
+        return result
+    log = list(result.get("log") or [])
+    H0 = np.asarray(result["H_w_to_world"], float)
+    Hk, rec = kerb_refine(ir, R, H0, image=image, log=log)
+    rec["after_set"] = True
+    if Hk is None:
+        result["kerb_fit"], result["log"] = rec, log
+        result["placement_accuracy"] = describe_accuracy(result)
+        return result
+    keep = {k: result[k] for k in ("input", "timings_s", "set_log", "state_hint") if k in result}
+    new = result_from_pose(R, ir, H0, str(result.get("model") or "fit to roads") + KERB_MODEL_SUFFIX,
+                           notes=[n for n in result.get("notes", [])], hints=hints or result.get("hints"), log=log,
+                           place_at=Hk)
+    new.update(keep)
+    new["kerb_fit"] = rec
+    new["placement_accuracy"] = describe_accuracy(new)
+    return new
+
+
+def run_sheet(ir, R, hints=None, progress=None, kerb=None, kerb_image=None):
+    """Place one sheet. kerb: None follows FL_KERB (default on), False turns the kerb fit off, True forces it on.
+    kerb_image: the sheet render to fit kerbs from when the reading keeps none of its own (ir.image dropped)."""
     progress = progress or (lambda *a: None)
     t0 = time.time()
     log = []
@@ -225,8 +486,18 @@ def run_sheet(ir, R, hints=None, progress=None):
             result.update(status="failed", elements=[], routes=[], H_dcs_to_world=None, H_w_to_world=None,
                           reason=geo.get("reason"))
         else:
+            if kerb_enabled(kerb):
+                progress("Checking for surveyed kerb lines")
+                Hk, rec = kerb_refine(ir, R, geo["H"], image=kerb_image if kerb_image is not None else
+                                      getattr(ir, "image", None), log=log)
+                result["kerb_fit"] = rec
+                if Hk is not None:                    # everything downstream is built from the kerb-fitted pose;
+                    geo = dict(geo, H=Hk, H_sim=Hk,   # the fit-to-roads figures stay as measured on the street map
+                               model=str(geo.get("model") or "fit to roads") + KERB_MODEL_SUFFIX)
             progress("Scoring confidence")
             assemble(ir, geo, result)
+            if "kerb_fit" in result:
+                result["placement_accuracy"] = describe_accuracy(result)
     if R.region == "us":
         hint = mentioned_state(ir.title_lines + [h for h in (hints or [])])
         here = R.meta.get("state")
@@ -283,13 +554,14 @@ def solve_manual(R, ir, pairs, log=None):
                 labels_agreeing=max(2, len(pairs)), labels_matched=0, resid=best["d"], label_consistency=0.0, log=log)
 
 
-def run(path, R: RefMap, out_dir=None, hints=None, progress=None, page=0):
-    """Single sheet (first page by default). Kept for the benchmark and CLI."""
+def run(path, R: RefMap, out_dir=None, hints=None, progress=None, page=0, kerb=None):
+    """Single sheet (first page by default). Kept for the benchmark and CLI.
+    kerb: None follows the FL_KERB environment variable (default on); False places from the street map only."""
     progress = progress or (lambda *a: None)
     t_start = time.time()
     progress("Reading the sheet")
     ir = read_any(path, page_no=page)
-    result = run_sheet(ir, R, hints, progress)
+    result = run_sheet(ir, R, hints, progress, kerb=kerb)
     result["input"] = os.path.basename(path)
     result["timings_s"]["read"] = round(sum(ir.timings.values()), 2)
     result["timings_s"]["total"] = round(time.time() - t_start, 2)
@@ -335,8 +607,14 @@ def to_geojson(result):
             lon, lat = to_ll.transform(c[:, 0], c[:, 1])
             feats.append(dict(type="Feature", geometry=dict(type="LineString", coordinates=np.c_[lon, lat].round(7).tolist()),
                               properties=dict(type=r["type"], fid=len(feats))))
+    acc = result.get("placement_accuracy") or {}
+    extra = {}
+    if acc:                                        # how the sheet was placed, how far to trust it, and whose data
+        extra = dict(placement_method=acc.get("method_text"), expected_accuracy=acc.get("accuracy_text"),
+                     placement_detail=acc.get("detail"), kerb_source=acc.get("source"),
+                     kerb_attribution=acc.get("licence_note"))
     return dict(type="FeatureCollection", features=feats,
-                properties=dict(source=result.get("input"), page=result.get("page"), status=result["status"],
+                properties=dict(extra, source=result.get("input"), page=result.get("page"), status=result["status"],
                                 placement=(result.get("placement") or {}).get("text"),
                                 placement_low_confidence=bool((result.get("placement") or {}).get("low_conf")),
                                 region=result.get("region", "gb"), crs=crs, export_crs=xcrs,

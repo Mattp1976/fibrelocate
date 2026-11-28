@@ -83,6 +83,9 @@ def to_gpkg(fcs: dict):
                 p.to_file(path, layer=f"{name}_kit", driver="GPKG")
             if l is not None:
                 l.to_file(path, layer=f"{name}_routes", driver="GPKG")
+        if not os.path.exists(path):                      # a sheet with no kit or routes: a valid, empty GeoPackage
+            crs = info(next(iter(fcs.values())))["export_crs"] if fcs else "EPSG:4326"
+            gpd.GeoDataFrame({"id": []}, geometry=[], crs=crs).to_file(path, layer="kit", driver="GPKG")
         return open(path, "rb").read(), "application/geopackage+sqlite3", "gpkg"
 
 
@@ -367,6 +370,17 @@ def to_package(fc, stem="fibrelocate", schema_name=None):
         z.writestr("bill_of_quantities.csv", to_boq_csv(fc)[0])
         z.writestr("field_mapping.json", json.dumps(schema, indent=1))
         unit = "US survey feet" if inf["export_units"] == "ftUS" else "metres"
+        hp = (fc or {}).get("properties") or {}
+        how = []                                          # how the sheet was placed, how far to trust it, whose data
+        if hp.get("placement_method") or hp.get("expected_accuracy"):
+            how = ["", "Placement: " + " ".join(str(hp[k]).rstrip(".") + "." for k in
+                                                ("placement_method", "expected_accuracy") if hp.get(k))]
+            if hp.get("placement_detail"):
+                how.append(str(hp["placement_detail"]))
+            if hp.get("kerb_attribution"):
+                how.append(str(hp["kerb_attribution"]))
+        if hp.get("attribution"):
+            how += ([""] if not how else []) + [str(hp["attribution"])]
         z.writestr("README.txt", "\n".join([
             f"FibreLocate construction package: {stem}",
             f"Grid: {inf['export_name']} ({inf['export_crs']}), lengths in {'feet' if inf['region'] == 'us' else 'metres'}.",
@@ -379,7 +393,7 @@ def to_package(fc, stem="fibrelocate", schema_name=None):
             "Spans run kit to kit. measured_length is re-measured from the reviewed geometry; written_length is what",
             "the drawing says. fibre_count_source / duct_source: 'label' = read off the drawing, 'inferred' = carried",
             "along the cable run from a labelled span. checks lists anything a reviewer should look at.",
-        ]))
+        ] + how))
     return buf.getvalue(), "application/zip", "zip"
 
 

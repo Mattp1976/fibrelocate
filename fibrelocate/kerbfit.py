@@ -7,6 +7,8 @@ sheet can be laid over the surveyed ones, which fixes the sheet far more tightly
     H2, stats = fit(P, H, Q)                                   # H: W -> world (metres); Q: kerb points (world)
     stats["accepted"], stats["median_m"], stats["split_half_m"]
 
+    H2, stats = fit_wide(P, H, Q, factors=(1.0, 2.0), reach=45)   # pose maybe far off or at the wrong scale
+
 How it works, and why:
   * Only line-like points are used, each with its direction; a drawn point may only pair with a kerb point that
     runs the same way. Text, symbols and crossing lines drop out.
@@ -35,23 +37,45 @@ NBINS = 6            # direction classes (30 degrees each)
 
 
 # ------------------------------------------------------------------------------------------------ drawing points
-def kerb_points_from_render(image_vec, frame_w=None, cell=3, min_len_px=120):
+def kerb_points_from_render(image_vec, frame_w=None, cell=3, min_len_px=120, join_px=0, dark=110):
     """Thin black linework of a sheet render (photo removed), as points in W = (u, -v).
 
     Kerbs and pavement edges are drawn as thin black lines; utilities, the route and right-of-way are coloured, text
     is short, arrows and table rules are thick or boxed. Keeps dark, colourless, thin strokes that belong to a long
-    connected line; drops everything near the plan frame."""
+    connected line; drops everything near the plan frame.
+
+    join_px: treat strokes whose ends lie within this many pixels as one line when judging its length. Many
+    drawings break the kerb line every inch or so for a label ("EOP", "BOC") or draw it dash-dot; each piece is
+    then shorter than min_len_px and, with join_px=0, the whole kerb is thrown away. Only the length test is
+    affected: the points returned are still the drawn pixels.
+    dark: a pixel counts as linework when its brightest channel is below this (0-255)."""
     iv = image_vec.astype(np.int16)
-    dark = (iv.max(2) < 110) & (iv.max(2) - iv.min(2) < 40)
+    dark = (iv.max(2) < dark) & (iv.max(2) - iv.min(2) < 40)
     m = dark.astype(np.uint8)
     thick = cv2.dilate(cv2.erode(m, np.ones((5, 5), np.uint8)), np.ones((9, 9), np.uint8))
     m[thick > 0] = 0
-    n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
-    span = np.hypot(st[:, cv2.CC_STAT_WIDTH], st[:, cv2.CC_STAT_HEIGHT])
-    fill = st[:, cv2.CC_STAT_AREA] / np.maximum(st[:, cv2.CC_STAT_WIDTH] * st[:, cv2.CC_STAT_HEIGHT], 1)
-    keep = (span >= min_len_px) & (fill < 0.2)
-    keep[0] = False
-    m = keep[lab]
+    m = _drop_boxes(m)
+    if join_px and join_px > 0:
+        # label the strokes after growing them, so pieces a short gap apart share a label; measure the pieces'
+        # own ink for the fill test (a paragraph of text joins up too, but covers far more of its box)
+        k = 2 * int(round(join_px / 2.0)) + 1
+        grown = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+        n, lab, st, _ = cv2.connectedComponentsWithStats(grown, connectivity=8)
+        ink = np.bincount(lab[m > 0], minlength=n)
+        w = np.maximum(st[:, cv2.CC_STAT_WIDTH] - (k - 1), 1)
+        h = np.maximum(st[:, cv2.CC_STAT_HEIGHT] - (k - 1), 1)
+        span = np.hypot(w, h)
+        fill = ink / np.maximum(w * h, 1)
+        keep = (span >= min_len_px) & (fill < 0.2)
+        keep[0] = False
+        m = keep[lab] & (m > 0)
+    else:
+        n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+        span = np.hypot(st[:, cv2.CC_STAT_WIDTH], st[:, cv2.CC_STAT_HEIGHT])
+        fill = st[:, cv2.CC_STAT_AREA] / np.maximum(st[:, cv2.CC_STAT_WIDTH] * st[:, cv2.CC_STAT_HEIGHT], 1)
+        keep = (span >= min_len_px) & (fill < 0.2)
+        keep[0] = False
+        m = keep[lab]
     ys, xs = np.nonzero(m)
     if len(xs) == 0:
         return np.zeros((0, 2))
@@ -68,6 +92,25 @@ def kerb_points_from_render(image_vec, frame_w=None, cell=3, min_len_px=120):
         inside = (P[:, 0] > x0 + e) & (P[:, 0] < x1 - e) & (P[:, 1] > y0 + e) & (P[:, 1] < y1 - e)
         P = P[inside]
     return P
+
+
+def _drop_boxes(m, min_side=0.3, edge=4, share=0.9):
+    """Remove drawn rectangles that are sheet furniture: the neat line round the plan and title-block boxes. A box
+    is a connected stroke at least min_side of the sheet's shorter side both ways whose ink lies almost wholly on
+    the edge of its own bounding box. Such a line is long, straight and thin, exactly what a kerb looks like to
+    the fit, and on a strip sheet the road runs parallel to it."""
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    lim = min_side * min(m.shape[:2])
+    big = np.nonzero((st[:, cv2.CC_STAT_WIDTH] > lim) & (st[:, cv2.CC_STAT_HEIGHT] > lim))[0]
+    for i in big:
+        if i == 0:
+            continue
+        x, y, w, h = st[i, cv2.CC_STAT_LEFT], st[i, cv2.CC_STAT_TOP], st[i, cv2.CC_STAT_WIDTH], st[i, cv2.CC_STAT_HEIGHT]
+        sub = lab[y:y + h, x:x + w] == i
+        inner = sub[edge:h - edge, edge:w - edge].sum()
+        if inner <= (1 - share) * sub.sum():
+            m[y:y + h, x:x + w][sub] = 0
+    return m
 
 
 # ------------------------------------------------------------------------------------------------ geometry helpers
@@ -345,8 +388,13 @@ def fit(P_w, H, Q, scale=None, reach=15.0, max_turn=2.0, max_median=0.30, max_sp
     accepted needs: median_m <= max_median, split_half_m <= max_split, kerbs both ways, kerb_covered >= min_covered,
            and no rival place scoring over max_rival of the best - unless the chosen place is within trust_m of the
            street-map pose and the rival at least twice as far (stats['rival'] says so when this was used).
+           A result further than reach + 1 m from H is refused.
     Limits: the fit only looks within `reach` of H. If H is further off than that, or the kerb pattern repeats (a
-           grid of equal blocks), a wrong place can pass every check here; see bench/kerb_selftest.py.
+           grid of equal blocks) within reach, a wrong place can pass every check here; see bench/kerb_selftest.py.
+           When H may be tens of metres off or at the wrong scale (strip sheets; a stated scale that disagrees
+           with the pose), use fit_wide(). Kerb lines broken by labels or drawn dash-dot need
+           kerb_points_from_render(..., join_px=20). Tested outside Madison in bench/kerb_city_denver.py and
+           bench/kerb_city_charlotte.py.
     """
     P_w = np.asarray(P_w, float)
     H = np.asarray(H, float)
@@ -444,6 +492,12 @@ def fit(P_w, H, Q, scale=None, reach=15.0, max_turn=2.0, max_median=0.30, max_sp
         why.append(f"drawn kerbs sit {ms['median_m']:.2f} m from surveyed ones")
     if ms["kerb_covered"] < min_covered:
         why.append(f"only {ms['kerb_covered']:.0%} of the kerb map under the sheet has a drawn line on it")
+    if stats["moved_m"] > reach + 1.0:
+        # The search is a square of +-reach, turned, then settled: it can end up beyond the distance it was asked
+        # to look within. That far from the street-map position nothing here has been compared with the places
+        # in between, and it is how a kerb map moved 60 m was once accepted on a sheet of repeating blocks.
+        why.append(f"the best position is {stats['moved_m']:.1f} m from the street-map position, outside the "
+                   f"{reach:.0f} m searched")
     if len(fixed) < 2:
         why.append("kerbs run one way only: position along the road is not fixed")
     if len(use) < 2:
@@ -462,6 +516,133 @@ def fit(P_w, H, Q, scale=None, reach=15.0, max_turn=2.0, max_median=0.30, max_sp
             why.append(f"a second position {np.hypot(*(ra - ms['at'])):.1f} m away fits almost as well")
     stats["accepted"] = not why
     return Hk, stats
+
+
+def _prep(P_w, H, thin=0.15):
+    """Drawing points placed by H, thinned, with direction; only the line-like ones. Returns (kept index, X, t)."""
+    X0 = apply(H, P_w)
+    keep = _thin(X0, thin)
+    t0, lin = directions(X0[keep], max(1.0, 4 * thin))
+    ok = lin > 0.85
+    return keep[ok], X0[keep][ok], t0[ok]
+
+
+def search(P_w, H, Q, factors=(1.0,), reach=40.0, max_turn=2.0, turn_step=0.5, res=0.4, top=6, ref=None):
+    """Wide, coarse search for where (and at what scale) the drawn linework lies on the kerb map.
+
+    For when the street-map pose cannot be trusted to the 15 m that fit() searches: a strip sheet of one road
+    (little fixes it lengthways), or a pose whose scale is off because the sheet was printed reduced and the
+    stated scale no longer holds. Tries every scale factor in `factors` (applied to H about the middle of the
+    drawing), every turn within max_turn and every shift within `reach`, on a coarser grid than fit(); the best
+    few are then settled onto the kerbs and ranked the way fit() ranks places.
+
+    Returns a list of dict(H, factor, moved_m, rot_deg, quality, frac_tight, kerb_covered, on_kerb, median_m),
+    best first; H is the candidate pose (W -> world) at that factor. Empty when nothing lands on kerbs.
+    Feed the best into fit(P_w, cand['H'], Q) to refine and judge it. fit_wide() does both."""
+    P_w = np.asarray(P_w, float)
+    H = np.asarray(H, float)
+    ref = ref if ref is not None else _Ref(Q)
+    if len(P_w) < 200 or ref.tree is None:
+        return []
+    c_w = P_w.mean(0)
+    rots = np.arange(-max_turn, max_turn + 1e-9, turn_step)
+    raw = []
+    prepped = {}
+    for f in factors:
+        c0 = apply(H, [c_w])[0]
+        Z = np.eye(3)
+        Z[:2, :2] *= f
+        Z[:2, 2] = c0 - f * c0
+        Hf = Z @ H
+        _, X, tX = _prep(P_w, Hf, thin=0.3)
+        if len(X) < 200:
+            continue
+        prepped[f] = (Hf, X, tX)
+        c = X.mean(0)
+        for rot in rots:
+            Xr = apply(_rot_about(c, rot), X) if rot else X
+            for sc, dx, dy in coarse_shifts(Xr, tX, ref, reach=reach, res=res, blur_m=max(0.3, 0.75 * res), top=3,
+                                            min_sep=max(0.8, 3 * res)):
+                raw.append((sc, f, rot, dx, dy))
+    raw.sort(key=lambda z: -z[0])
+    picked = []
+    for z in raw:                                           # best few that are not the same place and scale twice
+        if all(z[1] != p[1] or math.hypot(z[3] - p[3], z[4] - p[4]) > 3.0 for p in picked) and \
+                sum(1 for p in picked if p[1] == z[1]) < 3:
+            picked.append(z)
+        if len(picked) >= 3 * top:
+            break
+    out = []
+    for sc, f, rot, dx, dy in picked:
+        Hf, X, tX = prepped[f]
+        c = X.mean(0)
+        T0 = np.array([[1, 0, dx], [0, 1, dy], [0, 0, 1.0]]) @ _rot_about(c, rot)
+        T, info = _solve(apply(T0, X), tX, ref, "rigid", (1.2, 0.8, 0.5, 0.35))
+        if info.get("failed"):
+            continue
+        T = T @ T0
+        ms = _measure(apply(T, X), tX, ref)
+        if ms["median_m"] is None:
+            continue
+        if len(factors) > 1 and len(_fixed_dirs(ms["N"])) == 2:
+            # the factor grid is coarse: let the scale settle between its steps where kerbs run both ways
+            S, info = _solve(apply(T, X), tX, ref, "similarity", (0.8, 0.5, 0.35))
+            if not info.get("failed"):
+                ds = math.hypot(S[0, 0], S[1, 0])
+                ms2 = _measure(apply(S @ T, X), tX, ref)
+                if abs(ds - 1) < 0.02 and ms2["median_m"] is not None and ms2["on_kerb"] >= ms["on_kerb"]:
+                    T, ms, f = S @ T, ms2, f * ds
+        q = ms["frac_tight"] * (0.5 + 0.5 * ms["kerb_covered"])
+        at = apply(T, [c])[0] - c
+        out.append(dict(H=T @ Hf, factor=float(f), moved_m=float(np.hypot(*at)), at=at, coarse_score=float(sc),
+                        rot_deg=math.degrees(math.atan2(T[1, 0], T[0, 0])), quality=float(q),
+                        frac_tight=ms["frac_tight"], kerb_covered=ms["kerb_covered"], on_kerb=ms["on_kerb"],
+                        median_m=ms["median_m"]))
+    out.sort(key=lambda z: -z["quality"])
+    return out[:max(top, 1) * 3]
+
+
+def fit_wide(P_w, H, Q, factors=(1.0,), reach=40.0, max_turn=2.0, max_rival=0.8, same_place_m=3.0, ref=None, **fit_kw):
+    """search() then fit(): for poses that may be tens of metres off or at the wrong scale.
+
+    Returns (H_refined, stats) exactly as fit() does, with stats['wide'] added: dict(factor (scale factor chosen),
+    moved_m (how far the wide search moved the sheet before the fine fit), runner_up (quality of the best
+    DIFFERENT place found by the wide search as a share of the chosen one), rival (that place: factor, metres
+    away), candidates). The fit is refused, whatever the fine fit says, when a different place scores over
+    max_rival of the chosen one: over a long reach the street map can no longer break the tie.
+    stats['moved_m'] stays the fine fit's own move; stats['moved_total_m'] is the move from H at the sheet centre."""
+    P_w = np.asarray(P_w, float)
+    H = np.asarray(H, float)
+    ref = ref if ref is not None else _Ref(Q)
+    cands = search(P_w, H, Q, factors=factors, reach=reach, max_turn=max_turn, ref=ref)
+    if not cands:
+        return H, dict(accepted=False, reasons=["drawn lines do not land on kerbs anywhere within the wide search"])
+    best = cands[0]
+    c_w = P_w.mean(0)
+    pos = lambda Hc: apply(Hc, [c_w])[0]
+    # a different place: the sheet centre lands elsewhere, or the scale differs enough to move the sheet ends
+    half = 0.5 * float(np.hypot(*(np.ptp(apply(best["H"], P_w), 0))))
+    def differs(c):
+        return np.hypot(*(pos(c["H"]) - pos(best["H"]))) > same_place_m or \
+            abs(c["factor"] / best["factor"] - 1) * half > same_place_m
+    others = [c for c in cands[1:] if differs(c)]
+    ratio = others[0]["quality"] / best["quality"] if others and best["quality"] > 0 else 0.0
+    fit_kw.pop("scale", None)
+    Hk, st = fit(P_w, best["H"], Q, scale=None, ref=ref, reach=min(6.0, reach), max_turn=1.0, **fit_kw)
+    st["wide"] = dict(factor=best["factor"], moved_m=round(best["moved_m"], 2), runner_up=round(float(ratio), 3),
+                      rival=(dict(factor=others[0]["factor"], quality=round(others[0]["quality"], 3),
+                                  metres_away=round(float(np.hypot(*(pos(others[0]["H"]) - pos(best["H"])))), 1))
+                             if others else None),
+                      candidates=[dict(factor=c["factor"], moved_m=round(c["moved_m"], 1), quality=round(c["quality"], 3),
+                                       kerb_covered=round(c["kerb_covered"], 3), on_kerb=c["on_kerb"]) for c in cands])
+    st["moved_total_m"] = round(float(np.hypot(*(pos(Hk) - pos(H)))), 2)
+    if ratio > max_rival:
+        r = st["wide"]["rival"]
+        st.setdefault("reasons", []).append(
+            f"the wide search found a different place ({r['metres_away']:.0f} m away, scale x{r['factor']:.3f}) "
+            f"that fits {ratio:.0%} as well")
+        st["accepted"] = False
+    return Hk, st
 
 
 def line_shift(P_w, H, Q, reach=6.0):

@@ -6,6 +6,9 @@ Environment:   FL_DATA        data directory (reference store, jobs); on a host,
                               send HTTP basic auth with any username. On a host (Railway, or
                               FL_REQUIRE_PASSWORD=1) the app stays locked until it is set.
                MAX_UPLOAD_MB  per-file upload limit (default 80)
+               FL_KERB        0 turns off the fine fit to surveyed kerb lines (default on; it makes one
+                              read-only request to a city's public map server where one publishes kerbs);
+                              FL_KERB_TIMEOUT seconds per request (default 20)
 Regions: "gb" (Great Britain, OS open data) and "us" (New Jersey, Census TIGER/Line). On first start
 each missing reference store is downloaded and built (UK about 10 minutes, New Jersey about 1 minute).
 """
@@ -38,7 +41,8 @@ from fibrelocate import __version__  # noqa: E402
 from fibrelocate import export as EX  # noqa: E402
 from fibrelocate.geom import apply  # noqa: E402
 from fibrelocate.pipeline import (run_sheet, solve_manual, assemble, to_geojson, sheets, region_info,  # noqa: E402
-                                  result_from_pose, demote, shift_result)
+                                  result_from_pose, demote, shift_result, describe_accuracy, refit_kerbs,
+                                  kerb_enabled, kerb_record_current)
 from fibrelocate import chain  # noqa: E402
 from fibrelocate.regions import PROFILES, TYPE_NAMES, US_STATES  # noqa: E402
 from fibrelocate.readers import read_any  # noqa: E402
@@ -352,12 +356,25 @@ def own_placement(result):
     return dict(how="own", short="from its own street names", text="Placed from its own street names.")
 
 
+def accuracy_of(result, placed):
+    """Placement method and expected accuracy in plain words (pipeline.describe_accuracy), for the job list, the
+    detail panel and the exports. Worked out from the result as it stands, so a sheet moved after its kerb fit
+    never keeps the kerb-fit wording."""
+    acc = describe_accuracy(result, low_conf=bool(placed and placed.get("low_conf")))
+    if acc and placed and placed.get("how") == "manual" and acc.get("method") == "street":
+        acc["method_text"] = "Placed from your control points and the street map"
+    return acc
+
+
 def finish(jid, ir, result, R, placed=None, **extra):
     """Persist outputs: result, editable features, preview, overlay, summary.
     placed: how the sheet was placed (dict(how, short, text, low_conf, ...)); worked out here for a sheet on its own."""
     d = os.path.join(JOBS, jid)
     placed = placed or own_placement(result)
     result["placement"] = placed
+    acc = accuracy_of(result, placed)
+    result["placement_accuracy"] = acc
+    extra.setdefault("accuracy", acc)
     if placed and placed["text"] not in result.setdefault("notes", []):
         result["notes"].append(placed["text"])
     Ai = np.linalg.inv(ir.A_prev2w) if ir.A_prev2w is not None else None
@@ -414,10 +431,12 @@ def process(jid, kind, payload):
             if ir.preview is not None:
                 cv2.imwrite(os.path.join(d, "preview.jpg"), cv2.cvtColor(ir.preview, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
                 update_meta(jid, preview=[int(ir.preview.shape[1]), int(ir.preview.shape[0])])
+            page_img = ir.image if ir.image_vec is None else None   # only needed where there is no photo-free render
             ir.image = None
             save_ir(d, ir)
             result = run_sheet(ir, R, meta.get("hints") or None,
-                               progress=lambda s: update_meta(jid, step=s))
+                               progress=lambda s: update_meta(jid, step=s), kerb_image=page_img)
+            page_img = None
             save_ir(d, ir)                       # with anything the locate step read by OCR: the set pass needs it
         else:
             with open(os.path.join(d, "ir.pkl"), "rb") as f:
@@ -530,7 +549,7 @@ def _load_set_sheet(jid):
     except Exception:
         n_ml = 0
     return dict(jid=jid, meta=meta, ir=ir, own=own, cur=cur, title_scale=ir.scale_hint, n_ml=n_ml,
-                own_status=own.get("status"))
+                own_status=own.get("status"), own_H=own.get("H_w_to_world"))
 
 
 def process_set(sid):
@@ -577,7 +596,7 @@ def process_set(sid):
             def rerun(ir):
                 n_rerun[0] += 1
                 update_set(sid, step=f"Sheet {ir.page + 1} tried again with what the set shows ({n_rerun[0]})")
-                return run_sheet(ir, R, hints.get(id(ir)))
+                return run_sheet(ir, R, hints.get(id(ir)), kerb=False)   # kerbs are fitted once the set has settled
 
             states = chain.solve_set(R, irs, results, rerun, log)
             for s, st, res in zip(run, states, results):
@@ -614,6 +633,22 @@ def process_set(sid):
                     res["notes"] = [n for n in res.get("notes", []) if "Placed away from the sheets" not in n]
             if placed is None:
                 placed = own_placement(res)
+            # Kerb fit and the set pass: a kerb fit is a claim about one pose. If the set pass left this sheet at a
+            # different pose from the one its kerb record is about (moved onto printed coordinates, placed again,
+            # placed from its neighbour), the fit is run again from the new pose; where that is not possible or
+            # not accepted the claim is dropped and the sheet reads "street map only".
+            stale = bool(res.get("kerb_fit")) and not kerb_record_current(res)
+            fresh = not res.get("kerb_fit") and kerb_enabled() and not _same_pose(res.get("H_w_to_world"), s["own_H"])
+            if (stale or fresh) and res.get("drawing_type") == "map-based" and res.get("H_w_to_world") is not None:
+                ok = bool(placed) and not placed.get("low_conf") and placed.get("how") != "set_aside"
+                if ok and kerb_enabled():
+                    update_set(sid, step=f"Sheet {ir.page + 1}: fitting to surveyed kerb lines again")
+                    with open(os.path.join(d, "ir.pkl"), "rb") as f:
+                        ir.image_vec = pickle.load(f).image_vec    # one sheet's linework at a time
+                try:
+                    res = refit_kerbs(R, ir, res, hints=m.get("hints"), allow=ok)
+                finally:
+                    ir.image_vec = None
             res["input"] = m.get("file")
             res.setdefault("timings_s", (s["cur"].get("timings_s") or {}))
             res["notes"] = [n for n in res.get("notes", []) if not n.startswith("Placed from") and n != SET_ASIDE]
@@ -634,8 +669,16 @@ def process_set(sid):
                 if placed:
                     cur["notes"].append(placed["text"])
                 cur["set_log"] = res["set_log"]
+                acc = accuracy_of(cur, placed)
+                cur["placement_accuracy"] = acc
                 write_json(os.path.join(d, "result.json"), cur)
-                update_meta(jid, placed=placed)
+                fc = read_json(os.path.join(d, "features.json"))
+                if fc and isinstance(fc.get("properties"), dict) and acc:   # the export header says the same
+                    fc["properties"].update(placement_method=acc.get("method_text"), expected_accuracy=acc.get("accuracy_text"),
+                                            placement_detail=acc.get("detail"), kerb_source=acc.get("source"),
+                                            kerb_attribution=acc.get("licence_note"))
+                    write_json(os.path.join(d, "features.json"), fc)
+                update_meta(jid, placed=placed, accuracy=acc)
     except Exception as ex:
         traceback.print_exc()
         err = f"{type(ex).__name__}: {ex}"

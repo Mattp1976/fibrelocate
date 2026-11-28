@@ -58,6 +58,8 @@ section.detail{border-right:0;border-left:1px solid var(--rule)}
 .job .how.low{color:var(--warn);font-weight:600}
 .howbox{margin:10px 0 0;padding:8px 10px;border-radius:6px;background:var(--field);font-size:14px}
 .howbox.low{background:#fff7ed;border:1px dashed #b45309}
+.howbox.acc.kerb{border-left:3px solid #15803d}
+.job .how.kerb{color:#15803d}
 .pill.located{color:var(--ok)}.pill.uncertain{color:var(--warn)}.pill.failed,.pill.error{color:var(--bad)}.pill.queued,.pill.running{color:var(--muted)}
 .stage{position:relative;display:flex;flex-direction:column;min-height:0}
 .tabs{display:flex;gap:6px;padding:8px 10px;background:var(--bg);border-bottom:1px solid var(--rule);flex-wrap:wrap;align-items:center}
@@ -247,12 +249,13 @@ async function loadJobs(){
   const pg=(m.n_pages>1?' · sheet '+(m.page+1)+' of '+m.n_pages:'')+(m.state&&US()?' · '+esc(m.state):'');
   return '<div class="job'+(m.id===sel?' on':'')+'" data-id="'+m.id+'" tabindex="0"><div class="f">'+esc(m.file)+pg+'</div><div class="s">'+pill(m)+' '+st+(m.n_elements!=null&&m.status!=='running'?' · '+m.n_elements+' items':'')+(m.edited?' · edited':'')+'</div>'+
    (done(m)&&m.placed?'<div class="how'+(m.placed.low_conf?' low':'')+'">'+esc(howLine(m.placed))+'</div>':'')+
+   (done(m)&&m.accuracy?'<div class="how'+(m.accuracy.method==='kerb'?' kerb':'')+'">'+esc(accLine(m.accuracy))+'</div>':'')+
    (done(m)&&m.set_busy?'<div class="how"><span class="spin"></span>'+esc(m.set_busy)+'</div>':'')+'</div>'}).join(''):'<div class="pad note">No '+(US()?'US':'UK')+' drawings yet. Upload a PDF, scan or DXF.</div>';
  $('empty').hidden=!!jobs.length;$('views').hidden=!jobs.length;
  const busy=allJobs.some(m=>m.status==='queued'||m.status==='running'||m.set_busy);
  if(sel){const m=jobs.find(x=>x.id===sel);
   // the whole-set check can change a finished sheet (new position, or only how it is described): show it
-  const setChanged=m&&cur&&done(m)&&!manual&&(JSON.stringify(m.placed||null)!==JSON.stringify(cur.meta.placed||null)||(m.set_note||'')!==(cur.meta.set_note||'')||(m.set_busy||'')!==(cur.meta.set_busy||''));
+  const setChanged=m&&cur&&done(m)&&!manual&&(JSON.stringify(m.placed||null)!==JSON.stringify(cur.meta.placed||null)||JSON.stringify(m.accuracy||null)!==JSON.stringify(cur.meta.accuracy||null)||(m.set_note||'')!==(cur.meta.set_note||'')||(m.set_busy||'')!==(cur.meta.set_busy||''));
   if(m&&cur&&done(m)&&(m.finished&&cur.meta.finished!==m.finished||setChanged))select(sel,true);else if(m&&(m.status==='running'||m.status==='queued'))renderPending(m)}
  if(busy)setTimeout(loadJobs,1800);
 }
@@ -261,6 +264,9 @@ const done=m=>m.status!=='running'&&m.status!=='queued';
 // a sheet placed only from its neighbour is shown differently from one its own street names confirm
 const lowc=m=>m.status==='located'&&m.placed&&m.placed.low_conf;
 const pill=m=>'<span class="pill '+(lowc(m)?'lowc':esc(m.status))+'">'+esc(lowc(m)?'Located · lower confidence':label(m.status))+'</span>';
+// placement method and expected accuracy (kerb fit or street map only), as worked out by the server
+const accLine=a=>(a.method_text||'')+(a.accuracy_text?' · '+a.accuracy_text.replace(/^Expected accuracy: /,'').replace(/\.$/,''):'');
+const accBox=a=>'<div class="howbox acc'+(a.method==='kerb'?' kerb':'')+'"><b>'+esc(a.method_text||'Placement')+'</b><br>'+esc(a.accuracy_text||'')+(a.detail?'<br><span class="note">'+esc(a.detail)+'</span>':'')+(a.licence_note?'<br><span class="note">'+esc(a.licence_note)+'</span>':'')+'</div>';
 const howLine=p=>p.how==='set_aside'?'Set aside: out of sequence with its neighbours':'Placed '+p.short;
 $('jobs').addEventListener('click',e=>{const d=e.target.closest('.job');if(d)select(d.dataset.id)});
 $('jobs').addEventListener('keydown',e=>{if(e.key==='Enter'){const d=e.target.closest('.job');if(d)select(d.dataset.id)}});
@@ -389,6 +395,7 @@ function renderDetail(){
  const st=m.status;
  let head='<div class="pad"><h2 style="overflow-wrap:anywhere">'+esc(m.file)+(m.n_pages>1?' · sheet '+(m.page+1):'')+'</h2>'+pill(m)+(m.near?' <span class="note">near '+esc(m.near.name)+'</span>':'')+
  (m.placed?'<div class="howbox'+(m.placed.low_conf?' low':'')+'"><b>'+(m.placed.how==='set_aside'?'Set aside':(m.placed.low_conf?'How it was placed (lower confidence)':'How it was placed'))+'</b><br>'+esc(m.placed.text)+(m.placed.how==='set_aside'?' Add a hint or fix it by hand.':'')+'</div>':'')+
+ (m.accuracy?accBox(m.accuracy):'')+
  (m.set_busy?'<p class="note"><span class="spin"></span>'+esc(m.set_busy)+'. Its position may still change.</p>':'')+
  (m.set_note&&!m.set_busy?'<p class="note">'+esc(m.set_note)+' <button class="btn sm" id="setagain" type="button" title="Use this after fixing a sheet by hand or re-running one: the other sheets are placed again from it">Check the set again</button></p>':'')+
  (st==='failed'?'<p class="note">'+esc(r.reason||m.reason||'Could not find a consistent position.')+' Add a town or '+(US()?'ZIP code':'postcode')+' below, or fix it by hand.</p>':'')+
