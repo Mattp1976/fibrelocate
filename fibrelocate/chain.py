@@ -305,6 +305,34 @@ def consensus_scale(states):
     return best[0] if best[1] >= 0.45 * tot else None
 
 
+def station_scale(text_sets):
+    """The set's scale (metres of ground per W unit) from the stationing written along the route. Two station
+    labels on one sheet are a known number of feet apart on the ground and a measurable distance apart on the
+    paper, whatever the title block says. text_sets: each sheet's texts. Returns (scale, pairs agreeing, pairs)
+    or None when the labels are too few or do not agree."""
+    r = []
+    for texts in text_sets:
+        C = []
+        for t in texts:
+            m = STA.match(t.text) or STA_OCR.match(t.text)
+            if m:
+                C.append((float(t.cx), float(t.cy), int(m.group(1)) * 100 + int(m.group(2))))
+        for i in range(len(C)):
+            for j in range(i + 1, len(C)):
+                d = math.hypot(C[i][0] - C[j][0], C[i][1] - C[j][1])
+                ds = abs(C[i][2] - C[j][2])
+                if d > 150 and 20 < ds < 1500:
+                    r.append(ds / d)                      # feet per W unit
+    if len(r) < 6:
+        return None
+    r = np.array(r)
+    best = max(r, key=lambda v: int((np.abs(r / v - 1) < 0.05).sum()))
+    agree = np.abs(r / best - 1) < 0.05
+    if agree.sum() < 5 or agree.sum() < 0.5 * len(r):
+        return None
+    return float(np.median(r[agree]) * 0.3048), int(agree.sum()), int(len(r))
+
+
 def sequence_outliers(states, s):
     """Self-placed sheets that sit in the wrong place for their position in the run. A sheet a few numbers away
     must be a few sheet-lengths away. Returns indices to demote."""
@@ -369,6 +397,10 @@ def solve_set(R, irs, results, rerun, log=None):
         st["inl"] = res.get("inlier_frac") or 0.3
     # 1. one scale for the set
     s = consensus_scale(states)
+    s_from = "the sheets that placed themselves"
+    st_sc = station_scale([ir.map_texts for ir in irs if getattr(ir, "map_texts", None) is not None])
+    if st_sc is not None:                                 # the drawing's own measurements outrank a fitted scale
+        s, s_from = st_sc[0], f"the stationing written along the route ({st_sc[1]} of {st_sc[2]} label pairs agree)"
     if s is not None:
         n = 0
         for i, (ir, res, st) in enumerate(zip(irs, results, states)):
@@ -382,7 +414,7 @@ def solve_set(R, irs, results, rerun, log=None):
                 states[i] = sheet_state(ir, res2)
                 states[i]["inl"] = res2.get("inlier_frac") or 0.3
                 n += 1
-        log.append(f"set scale 1:{s / irs[0].unit_m:.0f} taken from the sheets that placed themselves; {n} sheets tried again at it")
+        log.append(f"set scale 1:{s / irs[0].unit_m:.0f} taken from {s_from}; {n} sheets tried again at it")
     else:
         located = [st for st in states if st["H"] is not None and st["status"] == "located"]
         if not located:

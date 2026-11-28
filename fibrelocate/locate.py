@@ -503,7 +503,7 @@ def georeference(R, ir, log=None, hints=None, progress=None):
                 tree = cKDTree(Q)
                 H, inl, med, d = icp(ir.base_pts, h["H"], Q, tree)
                 if ir.kind == "pdf" and ir.scale_hint and not ir.is_schematic and \
-                        abs(decompose_similarity(H)[0] / h["s"] - 1) > 0.05:
+                        abs(decompose_similarity(H)[0] / h["s"] - 1) > (0.01 if getattr(ir, "scale_locked", False) else 0.05):
                     # a vector sheet states its scale: a free fit that wandered off it is held to it instead
                     H, inl, med, d = icp(ir.base_pts, h["H"], Q, tree, scale=h["s"])
                 res_modes.append((inl, med, mode, H, Q, tree, d))
