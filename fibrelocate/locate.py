@@ -50,7 +50,7 @@ def _is_sheet_word(text):
     return classify_label(text, "point") is not None or classify_label(text, "line") is not None
 from .regions import US_STATES as _USS
 _US_STATE_NAMES = {v[1].upper(): k for k, v in _USS.items()}
-ID_LIKE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$|^[A-Z]{1,4}\d{0,3}-[A-Z]{0,2}\d{2,5}[A-Z]?$", re.I)     # "MH-204", "SC1-H011A"
+ID_LIKE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$|^[A-Z]{1,4}\d{0,3}-[A-Z]{0,2}\d{2,5}[A-Z]?$|^[A-Z]{1,4}\d{1,3}-\w{2,6}$", re.I)     # "MH-204", "SC1-H011A"
 # construction notes on telecom drawings: never a street ("SPLICE POINT" ~ Price Point, "TEST STATION" ~ West Station)
 ANNOTATION = re.compile(r"\b(SPLICE|TEST STATION|PULL|REEL|COIL|SLACK|HAND ?HOLE|HH|CONDUIT|INNERDUCTS?|BORE|EXCAVATE|"
                         r"INTERCEPT|FOC|MARKER|PEDESTAL|RISER)\b", re.I)
@@ -58,7 +58,11 @@ ANNOTATION = re.compile(r"\b(SPLICE|TEST STATION|PULL|REEL|COIL|SLACK|HAND ?HOLE
 
 def street_observations(R, texts):
     obs, seen = [], {}
+    # the title of a detail drawn beside the map ("KNOB OAK LN." over "NOT TO SCALE") names a street but is not on it
+    nts = [t for t in texts if re.search(r"NOT\s+TO\s+SCALE|\bN\.?T\.?S\.?\b", t.text, re.I)]
     for t in texts:
+        if any(n is not t and math.hypot(n.cx - t.cx, n.cy - t.cy) < 2.5 * max(t.size, n.size) + 0.15 * t.length for n in nts):
+            continue
         if getattr(t, "source", "") == "route-ocr":     # quantities read along cables are not street names
             continue
         s = t.text.strip()
@@ -609,11 +613,44 @@ def georeference(R, ir, log=None, hints=None, progress=None):
             status = "uncertain"
     if best["hyp"]["nlab"] < 3 and (ge is None or ge > 80) and status == "located" and best["lc"] < 0.99:
         status = "uncertain"
+    if status == "located" and prior is None and (ge is None or ge > 80) and not names_cross(R, obs, best["H"]):
+        # every street name on the sheet runs the same way (one road, perhaps under two names): the names say which
+        # road, not where along it. Charlotte strip sheets naming only "Providence Rd / Highway 16" were "located"
+        # kilometres from their place this way.
+        status = "uncertain"
+        log.append("one-road check: all the street names on the sheet run along one road, so the position along it "
+                   "is not confirmed")
     return dict(status=status, H=best["H"], H_sim=H_sim, model=model, inlier_frac=best["inl"], median_resid=best["med"],
                 coverage=cov, fit_quality=fit,
                 labels_agreeing=best["hyp"]["nlab"], labels_matched=len(obs), mode=best["mode"], label_consistency=best["lc"],
                 metres_per_unit=s, rotation_deg=math.degrees(psi) % 360, log=log, obs=obs,
                 resid=best["d"], area=best["area"], places=places)
+
+
+def names_cross(R, obs, H, tol=14.0, min_deg=25.0):
+    """True when street labels that land on their streets name roads running in at least two directions."""
+    if not obs:
+        return False
+    P = apply(H, [[o["text"].cx, o["text"].cy] for o in obs])
+    roads = R.roads_in((*(P.min(0) - 60), *(P.max(0) + 60)), margin=200)
+    dirs = []
+    for o, p in zip(obs, P):
+        sel = roads[has_name(roads, [n for n, _ in o["matches"][:2]])]
+        if not len(sel):
+            continue
+        near = sel[shapely.distance(sel.geometry.values, Point(*p)) < tol]
+        if not len(near):
+            continue
+        pts, dd = sample_lines(near.geometry.values, step=2.0)
+        if len(pts):
+            d = dd[int(np.argmin(np.hypot(*(pts - p).T)))]
+            dirs.append(math.atan2(d[1], d[0]) % math.pi)
+    for i in range(len(dirs)):
+        for j in range(i + 1, len(dirs)):
+            a = abs(dirs[i] - dirs[j])
+            if min(a, math.pi - a) > math.radians(min_deg):
+                return True
+    return False
 
 
 def reference_coverage(Q, H, ir, tol=4.0):

@@ -769,13 +769,9 @@ def _pdf_texts(page, f):
     return texts
 
 
-def glyph_stations(page, f, work_dpi=400):
-    """Station marks ("165+00") on a CAD plot whose lettering is drawn as filled outlines rather than typed.
-    The lettering is the only small filled shapes on such a page, so it can be drawn alone, free of the road and
-    cable lines that defeat OCR. A station is a short run of digits with one smaller glyph, the plus sign, third
-    from its end; that fixes which way up it reads, and only the digits are sent to OCR.
-    Returns Text in image pixels at `f` px per point (like _pdf_texts)."""
-    from scipy.spatial import cKDTree
+def glyph_image(page, work_dpi=400, max_pt=14):
+    """The page's lettering alone, when it is drawn as small filled outlines (CAD plots): (gray image at work_dpi,
+    number of shapes). Roads, cables and every other stroked line are left out."""
     S = work_dpi / 72.0
     M = page.rotation_matrix
     r = page.rect
@@ -801,6 +797,18 @@ def glyph_stations(page, f, work_dpi=400):
         if len(pts) >= 3:
             cv2.fillPoly(img, [np.array(pts, np.float32).round().astype(np.int32)], 0)
             n_g += 1
+    return img, n_g
+
+
+def glyph_stations(page, f, work_dpi=400):
+    """Station marks ("165+00") on a CAD plot whose lettering is drawn as filled outlines rather than typed.
+    The lettering is the only small filled shapes on such a page, so it can be drawn alone, free of the road and
+    cable lines that defeat OCR. A station is a short run of digits with one smaller glyph, the plus sign, third
+    from its end; that fixes which way up it reads, and only the digits are sent to OCR.
+    Returns Text in image pixels at `f` px per point (like _pdf_texts)."""
+    from scipy.spatial import cKDTree
+    S = work_dpi / 72.0
+    img, n_g = glyph_image(page, work_dpi)
     if n_g < 300:                                        # typed lettering, or a scan: nothing to do here
         return []
     n, lab, st, cen = cv2.connectedComponentsWithStats(255 - img, 8)
@@ -971,6 +979,50 @@ def read_pdf(path, dpi=200, page_no=0):
     ir = _raster_common(img, texts, px_mm, "pdf", A, "sheet_mm", True, timings, img_vec=img_vec,
                         legend_fallback=(lambda: set_legend(path)) if len(doc) > 1 else None)
     ir.page, ir.n_pages = page_no, len(doc)
+    if ir.ocr_map is not None:
+        # Drawn lettering is read by OCR over the whole render, where road and cable lines run through the names.
+        # On a CAD plot the lettering can be drawn alone: read that too, and let it replace what it overlaps.
+        base_ocr = ir.ocr_map
+
+        def _ocr_map2(ir=ir, path=path, page_no=page_no, f=f, px_mm=px_mm, base_ocr=base_ocr):
+            n = base_ocr()
+            try:
+                import pymupdf
+                pg = pymupdf.open(path)[page_no]
+                k = 300 / 72.0
+                gimg, n_g = glyph_image(pg, 300, max_pt=20)
+                if n_g >= 300:
+                    new = spot_text(gimg, np.full(gimg.shape, 255, np.uint8), 300 / 25.4)
+                    r = f / k
+                    keep = []
+                    fw = ir.frame_w
+                    for t in new:
+                        if sum(c.isalpha() for c in t.text) < 4:
+                            continue
+                        t.cx, t.cy, t.size, t.length = t.cx * r, t.cy * r, t.size * r, t.length * r
+                        t.x0, t.y0, t.x1, t.y1 = t.x0 * r, t.y0 * r, t.x1 * r, t.y1 * r
+                        t.cy_img = t.cy
+                        t.u, t.v = t.cx, t.cy
+                        t.cy = -t.cy
+                        t.source = "glyph-ocr"
+                        if fw is not None and not (fw[:, 0].min() <= t.cx <= fw[:, 0].max() and fw[:, 1].min() <= t.cy <= fw[:, 1].max()):
+                            continue
+                        keep.append(t)
+                    if keep:
+                        def over(a, b):
+                            return math.hypot(a.cx - b.cx, a.cy - b.cy) < 0.5 * b.length + b.size
+                        # where both readings cover the same lettering, the longer one is the more complete
+                        ln = lambda t: sum(c.isalnum() for c in t.text)
+                        olds = [t for t in ir.map_texts if getattr(t, "source", "") == "ocr"]
+                        keep = [g for g in keep if all(ln(g) > ln(t) for t in olds if over(t, g))]
+                        ir.map_texts = [t for t in ir.map_texts if getattr(t, "source", "") != "ocr"
+                                        or not any(over(t, g) for g in keep)] + keep
+                        ir.geo_points = geo_points(ir.map_texts)
+                        n += len(keep)
+            except Exception:
+                pass
+            return n
+        ir.ocr_map = _ocr_map2
     return make_preview(ir)
 
 

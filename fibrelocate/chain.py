@@ -249,14 +249,32 @@ def place_from(R, placed, st, log=None, side_placed=None, fixed_along=False):
     return best
 
 
-def accept(c):
+def accept(c, stationing_agrees=False):
     if c is None:
         return False
     if max(c["inl"], c["cov"]) < 0.35 or c["cov"] < 0.3 or c["peak"] < 0.08:
         return False
     if c["lc"] is not None and c["n_obs"] >= 2 and c["lc"] < 0.5:
-        return False                                     # its own street names contradict the placement
+        # its own street names contradict the placement - unless the stationing written across the join agrees
+        # with it and at least one name is on its street (the others are then misreads: "Highway 1" for 16)
+        return bool(stationing_agrees and c["lc"] >= 0.25)
     return True
+
+
+def station_gap_agrees(a, b, Hb, tol=40.0):
+    """Does placing sheet b at Hb beside placed sheet a agree with the stationing? The two station marks nearest
+    each other in station, one on each sheet: straight-line ground distance against the written one."""
+    ma, mb = station_marks(a.get("texts")), station_marks(b.get("texts"))
+    if not ma or not mb or a.get("H") is None:
+        return False
+    pairs = sorted(((p, q) for p in ma for q in mb), key=lambda pq: abs(pq[0][2] - pq[1][2]))[:4]
+    n_ok = 0
+    for p, q in pairs:                                   # one of a sheet's marks may be a misread: two must agree
+        D = abs(p[2] - q[2]) * 0.3048
+        if 15 <= D <= 300:
+            d = float(np.hypot(*(apply(a["H"], [p[:2]])[0] - apply(Hb, [q[:2]])[0])))
+            n_ok += abs(d - D) <= tol
+    return n_ok >= min(2, len(pairs))
 
 
 def chain(R, states, log=None, max_run=60):
@@ -280,7 +298,7 @@ def chain(R, states, log=None, max_run=60):
             if b["status"] == "located" or b["non_plan"] or b["is_schematic"] or not b["matchlines"] or run >= max_run:
                 continue
             c = place_from(R, a, b, side_placed=nxt if direction == 1 else OPPOSITE[nxt])
-            if accept(c):
+            if accept(c, c is not None and station_gap_agrees(a, b, c["H"])):
                 b.update(H=c["H"], status="located", placed_by="adjoining sheet", snapped_m=c.get("snapped_m"), chain_fit=dict(
                     inliers=round(c["inl"], 2), coverage=round(c["cov"], 2), labels_on_street=c["lc"], from_page=a["page"]))
                 n += 1
@@ -392,6 +410,23 @@ def station_outliers(states, nxt, tol=25.0):
                 res[i] = abs(d - D) if d > D else max(0.0, (D - d) - 0.15 * D)     # a bend shortens the straight line
     good = lambda i: any(res.get(k, 1e9) <= tol for k in (i - 1, i))
     bad = set()
+    # a sheet turned end for end: its stations rise towards the sheets before it and fall towards those after
+    G, C = {}, {}
+    for i in range(len(states)):
+        if ok(i) and marks[i]:
+            W = apply(states[i]["H"], [m[:2] for m in marks[i]])
+            C[i] = W.mean(0)
+            lo, hi = int(np.argmin([m[2] for m in marks[i]])), int(np.argmax([m[2] for m in marks[i]]))
+            if marks[i][hi][2] - marks[i][lo][2] >= 100 and np.hypot(*(W[hi] - W[lo])) > 5:
+                G[i] = (W[hi] - W[lo]) / np.hypot(*(W[hi] - W[lo]))
+    for i, g in G.items():
+        votes = []
+        for step in (-1, 1):
+            n = next((i + step * k for k in (1, 2, 3) if i + step * k in C), None)
+            if n is not None and np.hypot(*(C[n] - C[i])) > 30:
+                votes.append((float((C[n] - C[i]) @ g) > 0) == (n > i))
+        if votes and not any(votes):
+            bad.add(i)
     for i, d in res.items():
         if d <= tol:
             continue
@@ -421,6 +456,9 @@ def station_adjust(states, nxt, log):
             r = slide(i + 1, i)
             if r:
                 check.append(abs(r[0]))
+                if abs(r[0]) > 15:
+                    log.append(f"sheets {states[i]['page'] + 1} and {states[i + 1]['page'] + 1}: the stationing puts them "
+                               f"{abs(r[0]):.0f} m nearer or further apart than they were placed")
     fixed = set(own)
     todo = [j for j, st in enumerate(states) if st.get("chain_only") and st["H"] is not None and st["status"] == "located"]
     todo.sort(key=lambda j: min([abs(j - i) for i in own] or [0]))
@@ -599,14 +637,24 @@ def solve_set(R, irs, results, rerun, log=None):
             # line can. Its own names may refine the position, not turn the sheet round.
             turn = abs(math.degrees(math.remainder(decompose_similarity(np.array(res2["H_w_to_world"]))[1]
                                                    - decompose_similarity(st["H"])[1], 2 * math.pi)))
+        crosses = False
         if turn is not None and turn <= 30.0:
+            # names along one road only cannot say where along it the sheet is: the neighbour and stationing do
+            try:
+                crosses = locate.names_cross(R, locate.street_observations(R, ir.map_texts), np.array(res2["H_w_to_world"]))
+            except Exception:
+                crosses = True
+        if turn is not None and turn <= 30.0 and crosses:
             results[i] = res2
             st.update(H=np.array(res2["H_w_to_world"]), placed_by="adjoining sheet, then its own street names")
         else:
             st["chain_only"] = True
-            if turn is not None:
+            if turn is not None and turn > 30.0:
                 log.append(f"sheet {st['page'] + 1}: its own street names would turn it {turn:.0f} degrees from where the "
                            f"match line puts it; kept as placed from its neighbour")
+            elif turn is not None:
+                log.append(f"sheet {st['page'] + 1}: its street names all run along one road, so they do not fix it "
+                           f"along that road; kept as placed from its neighbour")
     # 4. coordinates printed beside a handhole pin a strip sheet along its road better than anything else on it
     nxt = prepare(states)
     for st, ir in zip(states, irs):

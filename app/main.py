@@ -518,7 +518,7 @@ def set_placement(st, ir, result, title_scale):
             p["station_moved_m"] = st["station_moved_m"]
             p["short"] += "; set along the road by the stationing"
             p["text"] += (f" Its position along the road is set by the stationing written across the join"
-                          f" (moved {st['station_moved_m']:.0f} m): expect about 3 to 5 m along the road.")
+                          f" (moved {st['station_moved_m']:.0f} m). Along the road it may still be out by 10 m or more.")
         mv = st.get("snapped_to_coords_m")
         if mv is not None:
             p["moved_m"] = mv
