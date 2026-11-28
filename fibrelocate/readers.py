@@ -769,6 +769,136 @@ def _pdf_texts(page, f):
     return texts
 
 
+def glyph_stations(page, f, work_dpi=400):
+    """Station marks ("165+00") on a CAD plot whose lettering is drawn as filled outlines rather than typed.
+    The lettering is the only small filled shapes on such a page, so it can be drawn alone, free of the road and
+    cable lines that defeat OCR. A station is a short run of digits with one smaller glyph, the plus sign, third
+    from its end; that fixes which way up it reads, and only the digits are sent to OCR.
+    Returns Text in image pixels at `f` px per point (like _pdf_texts)."""
+    from scipy.spatial import cKDTree
+    S = work_dpi / 72.0
+    M = page.rotation_matrix
+    r = page.rect
+    img = np.full((int(round(r.height * S)) + 2, int(round(r.width * S)) + 2), 255, np.uint8)
+    n_g = 0
+    for g in page.get_drawings():
+        b = g["rect"]
+        if "f" not in g["type"] or g.get("fill") is None or max(b.width, b.height) > 14:
+            continue
+        pts = []
+        for it in g["items"]:
+            if it[0] == "l":
+                q = [it[1], it[2]]
+            elif it[0] == "c":
+                q = [it[1], it[2], it[3], it[4]]
+            elif it[0] == "qu":
+                q = [it[1].ul, it[1].ur, it[1].lr, it[1].ll]
+            elif it[0] == "re":
+                q = [it[1].tl, it[1].tr, it[1].br, it[1].bl]
+            else:
+                continue
+            pts.extend([((a * M).x * S, (a * M).y * S) for a in q])
+        if len(pts) >= 3:
+            cv2.fillPoly(img, [np.array(pts, np.float32).round().astype(np.int32)], 0)
+            n_g += 1
+    if n_g < 300:                                        # typed lettering, or a scan: nothing to do here
+        return []
+    n, lab, st, cen = cv2.connectedComponentsWithStats(255 - img, 8)
+    sz = np.maximum(st[:, 2], st[:, 3]).astype(float)
+    mm = work_dpi / 25.4
+    ok = np.where((sz > 0.5 * mm) & (sz < 3.5 * mm))[0]
+    ok = ok[ok != 0]
+    if len(ok) < 5:
+        return []
+    P, Z = cen[ok], sz[ok]
+    par = np.arange(len(ok))
+
+    def find(a):
+        while par[a] != a:
+            par[a] = par[par[a]]
+            a = par[a]
+        return a
+    for i, j in cKDTree(P).query_pairs(2.6 * mm):
+        if np.hypot(*(P[i] - P[j])) < 1.15 * max(Z[i], Z[j]) and 0.5 < Z[i] / Z[j] < 2:
+            par[find(i)] = find(j)
+    groups = {}
+    for i in range(len(ok)):
+        groups.setdefault(find(i), []).append(i)
+    tiles, meta = [], []
+    for g in groups.values():
+        if not 5 <= len(g) <= 8:
+            continue
+        Q = P[g]
+        c = Q.mean(0)
+        _, sv, vt = np.linalg.svd(Q - c)
+        if sv[1] > 0.25 * sv[0]:
+            continue
+        ax = vt[0]
+        nrm = np.array([-ax[1], ax[0]])
+        g = [g[i] for i in np.argsort(Q @ ax)]
+        hs = []
+        for i in g:
+            k = ok[i]
+            x, y, w_, h_ = st[k, :4]
+            ys, xs = np.nonzero(lab[y:y + h_, x:x + w_] == k)
+            hs.append(np.ptp(np.c_[xs, ys] @ nrm) + 1)
+        hs = np.array(hs)
+        h = float(np.median(hs))
+        small = np.where(hs < 0.78 * h)[0]
+        if len(small) != 1:
+            continue
+        k, n_ = int(small[0]), len(g)
+        flips = [fl for fl, cond in ((0, k == n_ - 3), (180, k == 2)) if cond]
+        if not flips:
+            continue
+        x0, y0 = (Q.min(0) - 3 * h).astype(int).clip(0)
+        x1, y1 = (Q.max(0) + 3 * h).astype(int)
+        keep = np.isin(lab[y0:y1, x0:x1], [ok[i] for j, i in enumerate(g) if j != k])
+        sub = np.where(keep, 0, 255).astype(np.uint8)
+        cc = c - np.array([x0, y0])
+        ang = math.degrees(math.atan2(ax[1], ax[0]))
+        L = np.ptp(Q @ ax) + 3 * h
+        for fl in flips:
+            A = cv2.getRotationMatrix2D((float(cc[0]), float(cc[1])), ang + fl, 1.0)
+            w, hh = int(L), int(2.4 * h)
+            A[0, 2] += w / 2 - cc[0]
+            A[1, 2] += hh / 2 - cc[1]
+            t = cv2.warpAffine(sub, A, (w, hh), flags=cv2.INTER_LINEAR, borderValue=255)
+            k_up = 44.0 / h
+            tiles.append(cv2.resize(t, None, fx=k_up, fy=k_up, interpolation=cv2.INTER_CUBIC))
+            meta.append((c / S * f, ang + fl, n_, h / S * f, L / S * f))
+    if not tiles:
+        return []
+    gap = 30
+    canvas = np.full((sum(t.shape[0] + gap for t in tiles) + gap, max(t.shape[1] for t in tiles) + 40), 255, np.uint8)
+    y, spans = gap, []
+    for t in tiles:
+        canvas[y:y + t.shape[0], 20:20 + t.shape[1]] = t
+        spans.append((y, y + t.shape[0]))
+        y += t.shape[0] + gap
+    dd = pytesseract.image_to_data(canvas, config="--psm 6 -c tessedit_char_whitelist=0123456789",
+                                   output_type=pytesseract.Output.DICT)
+    rows = {}
+    for i, w in enumerate(dd["text"]):
+        w = w.strip()
+        if not w:
+            continue
+        yc = dd["top"][i] + dd["height"][i] / 2
+        k = next((k for k, (a_, b_) in enumerate(spans) if a_ - 5 <= yc <= b_ + 5), None)
+        if k is not None:
+            rows.setdefault(k, []).append((dd["left"][i], w))
+    out = {}
+    for k, ws in rows.items():
+        txt = "".join(w for _, w in sorted(ws))
+        c, ang, n_, h, L = meta[k]
+        if len(txt) != n_ - 1:                           # every digit accounted for, or not at all
+            continue
+        out.setdefault((round(c[0]), round(c[1])), Text(f"{txt[:-2]}+{txt[-2:]}", float(c[0]), float(c[1]),
+                                                         -math.radians(ang), h, L, c[0] - L / 2, c[1] - h, c[0] + L / 2,
+                                                         c[1] + h, 90.0, "glyph"))
+    return list(out.values())
+
+
 _SET_LEGENDS = {}
 
 
@@ -812,6 +942,11 @@ def read_pdf(path, dpi=200, page_no=0):
     f = pix.w / page.rect.width                 # px per pt
     px_mm = f * 72 / 25.4
     texts = _pdf_texts(page, f)
+    try:                                        # station marks lettered as outlines (CAD plots): read from the vectors
+        have = {t.text.replace(" ", "") for t in texts}
+        texts += [t for t in glyph_stations(page, f) if t.text not in have]
+    except Exception:
+        pass
     img_vec = None
     try:
         pic = sum(max(0, (b[2] - b[0])) * max(0, (b[3] - b[1])) for b in (i["bbox"] for i in page.get_image_info()))

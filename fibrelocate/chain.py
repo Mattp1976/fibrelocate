@@ -305,6 +305,94 @@ def consensus_scale(states):
     return best[0] if best[1] >= 0.45 * tot else None
 
 
+def station_marks(texts):
+    """Station labels on a sheet as (x, y, feet). Marks read from the drawing's own outlines are exact and are of
+    the base map's stationing; where a sheet has them, typed or OCR'd look-alikes (redline cable footages, misreads)
+    are left out."""
+    C, G = [], []
+    for t in texts or []:
+        m = STA.match(t.text) or STA_OCR.match(t.text)
+        if m:
+            c = (float(t.cx), float(t.cy), float(int(m.group(1)) * 100 + int(m.group(2))))
+            (G if getattr(t, "source", "") == "glyph" else C).append(c)
+    return G or C
+
+
+def station_adjust(states, nxt, log):
+    """Slide sheets that were placed only from a neighbour along their road until the distance across each join
+    equals the distance the stationing writes for it. Sheets that placed themselves from their own street names
+    are left where they are, and the same sum is done across their joins as a check. Returns that check: the
+    disagreements in metres between stationing and placement at joins between self-placed sheets."""
+    n = len(states)
+    marks = [station_marks(st.get("texts")) if st["H"] is not None and st["status"] == "located" else [] for st in states]
+    # one series along the set: drop marks far from the run of the others (a misread, another alignment)
+    med = [(i, float(np.median([m[2] for m in ms]))) for i, ms in enumerate(marks) if ms]
+    if len(med) < 3:
+        return []
+    I, S = np.array([a for a, _ in med], float), np.array([b for _, b in med])
+    slopes = [(S[b] - S[a]) / (I[b] - I[a]) for a in range(len(I)) for b in range(a + 1, len(I))]
+    k = float(np.median(slopes))
+    b0 = float(np.median(S - k * I))
+    if abs(k) < 50:
+        return []
+    marks = [[m for m in ms if abs(m[2] - (k * i + b0)) < 1.5 * abs(k)] for i, ms in enumerate(marks)]
+
+    def slide(j, i):
+        """How far (m) sheet j must move along its road for its stationing to meet sheet i's; None if unknown."""
+        if not marks[i] or not marks[j]:
+            return None
+        Hi, Hj = states[i]["H"], states[j]["H"]
+        side = nxt if i > j else OPPOSITE[nxt]
+        ms = [m for m in states[j]["matchlines"] if m.get("side") == side] or states[j]["matchlines"]
+        if not ms:
+            return None
+        psi = decompose_similarity(Hj)[1]
+        nw = np.array([[math.cos(psi), -math.sin(psi)], [math.sin(psi), math.cos(psi)]]) @ np.asarray(ms[0]["n"], float)
+        nw = nw / np.hypot(*nw)
+        near = lambda M, ref: sorted(M, key=lambda m: abs(m[2] - ref))[:2]
+        A = near(marks[i], np.median([m[2] for m in marks[j]]))
+        B = near(marks[j], np.median([m[2] for m in marks[i]]))
+        out = []
+        for a in A:
+            for b in B:
+                D = abs(a[2] - b[2]) * 0.3048
+                d0 = apply(Hj, [b[:2]])[0] - apply(Hi, [a[:2]])[0]
+                al = float(d0 @ nw)
+                perp2 = float(d0 @ d0) - al * al
+                if D < 10 or D > 400 or perp2 > (D / 3) ** 2:
+                    continue
+                want = math.sqrt(D * D - perp2)
+                out.append(min((want - al, -want - al), key=abs))
+        return (float(np.median(out)), nw) if out else None
+
+    own = [i for i, st in enumerate(states) if st["H"] is not None and st["status"] == "located" and not st.get("chain_only")]
+    check = []
+    for i in own:
+        if i + 1 in own:
+            r = slide(i + 1, i)
+            if r:
+                check.append(abs(r[0]))
+    fixed = set(own)
+    todo = [j for j, st in enumerate(states) if st.get("chain_only") and st["H"] is not None and st["status"] == "located"]
+    todo.sort(key=lambda j: min([abs(j - i) for i in own] or [0]))
+    for j in todo:
+        rs = [r for r in (slide(j, i) for i in (j - 1, j + 1) if i in fixed) if r]
+        if rs:
+            d = float(np.mean([r[0] for r in rs]))
+            if abs(d) < 80:
+                H2 = states[j]["H"].copy()
+                H2[:2, 2] += d * rs[0][1]
+                states[j].update(H=H2, station_moved_m=round(abs(d), 1), placed_by="adjoining sheet and the stationing")
+                if abs(d) >= 1:
+                    log.append(f"sheet {states[j]['page'] + 1}: moved {abs(d):.0f} m along the road to agree with the "
+                               f"stationing written across the join")
+        fixed.add(j)
+    if check:
+        log.append(f"stationing against placement at {len(check)} joins between sheets that placed themselves: "
+                   f"median {np.median(check):.1f} m, worst {max(check):.1f} m")
+    return check
+
+
 def station_scale(text_sets):
     """The set's scale (metres of ground per W unit) from the stationing written along the route. Two station
     labels on one sheet are a known number of feet apart on the ground and a measurable distance apart on the
@@ -312,11 +400,7 @@ def station_scale(text_sets):
     or None when the labels are too few or do not agree."""
     r = []
     for texts in text_sets:
-        C = []
-        for t in texts:
-            m = STA.match(t.text) or STA_OCR.match(t.text)
-            if m:
-                C.append((float(t.cx), float(t.cy), int(m.group(1)) * 100 + int(m.group(2))))
+        C = station_marks(texts)
         for i in range(len(C)):
             for j in range(i + 1, len(C)):
                 d = math.hypot(C[i][0] - C[j][0], C[i][1] - C[j][1])
@@ -480,11 +564,19 @@ def solve_set(R, irs, results, rerun, log=None):
         n_w = np.array([[math.cos(psi), -math.sin(psi)], [math.sin(psi), math.cos(psi)]]) @ ms[0]["n"]
         v = np.median([b - apply(H, [a])[0] for a, b in anchors], axis=0)
         along = float(np.dot(v, n_w))
-        if abs(along) < 120:
+        # the label sits an inch from its handhole and such coordinates are often only good to 15-25 m (they
+        # disagree with the drawing's own written distances by that much): use them to catch a gross slip only
+        if 40 < abs(along) < 150:
             H2 = H.copy()
             H2[:2, 2] += along * n_w
             st.update(H=H2, snapped_to_coords_m=round(abs(along), 1))
             log.append(f"sheet {st['page'] + 1}: moved {abs(along):.0f} m along the road onto the coordinates printed on it")
+    # 5. the stationing written along the route fixes the gap across each join
+    if nxt:
+        try:
+            station_adjust(states, nxt, log)
+        except Exception as ex:
+            log.append(f"stationing check skipped ({ex})")
     return states
 
 
@@ -499,11 +591,7 @@ def station_fit(st, s, units_per_ft=0.3048):
     """Stationing along a strip sheet as a line: station_ft = sigma * k * x + b (x = W coordinate along the strip).
     The slope's size is known from the scale, so two agreeing labels are enough. Returns dict or None."""
     k = s / units_per_ft                                   # feet per W unit
-    C = []
-    for t in st["texts"]:
-        m = STA.match(t.text) or STA_OCR.match(t.text)
-        if m:
-            C.append((float(t.cx), float(int(m.group(1)) * 100 + int(m.group(2)))))
+    C = [(x, ft) for x, _, ft in station_marks(st["texts"])]
     if len(C) < 2:
         return None
     X = np.array([c[0] for c in C])
