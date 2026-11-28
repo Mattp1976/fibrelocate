@@ -1,0 +1,10 @@
+madison            plan   6  located   6 (right 6, wrong 0, unchecked 0)  uncertain  0  failed  0   survey-based plan set
+denver_verizon     plan   3  located   3 (right 3, wrong 0, unchecked 0)  uncertain  0  failed  0   plan on aerial photo, coordinates printed
+denver_ripple      plan   1  located   1 (right 1, wrong 0, unchecked 0)  uncertain  0  failed  0   site plan
+pa_rail_crossing   plan   1  located   0 (right 0, wrong 0, unchecked 0)  uncertain  1  failed  0   crossing sketch, coordinates printed
+talkeetna          plan   6  located   0 (right 0, wrong 0, unchecked 0)  uncertain  3  failed  3   strip set, roads as grey fills
+fort_bend          plan   2  located   0 (right 0, wrong 0, unchecked 0)  uncertain  2  failed  0   sketch plan
+seattle_sample     plan   2  located   0 (right 0, wrong 0, unchecked 0)  uncertain  2  failed  0   redacted sample sketch
+portage            plan  12  located   0 (right 0, wrong 0, unchecked 0)  uncertain  0  failed 12   aerial photo strips along a railway, no street names
+anoka              plan   2  located   0 (right 0, wrong 0, unchecked 0)  uncertain  0  failed  2   GIS map sheets
+TOTAL              plan  35  located  10 (right 10, wrong 0, unchecked 0)  uncertain  8  failed 17
