@@ -224,7 +224,7 @@ def place_from(R, placed, st, log=None, side_placed=None, fixed_along=False):
         shifts = []
         for o, pw in zip(obs, P):
             roads = R.roads_in((pw[0] - 90, pw[1] - 90, pw[0] + 90, pw[1] + 90), margin=0)
-            sel = roads[has_name(roads, [n for n, _ in o["matches"][:1]])]
+            sel = roads[has_name(roads, locate.match_names(o, 1))]
             if not len(sel):
                 continue
             g = shapely.union_all(sel.geometry.values)

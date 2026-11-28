@@ -194,6 +194,32 @@ class RefMap:
             m = re.match(r"^(NORTH|SOUTH|EAST|WEST|NORTHEAST|NORTHWEST|SOUTHEAST|SOUTHWEST) (.{4,})$", q)
             if m and len(m.group(2).split()) >= 2 and m.group(2) in self.name_to_iids:
                 out[m.group(2)] = max(out.get(m.group(2), 0), 96.0)
+            top = sorted(out.items(), key=lambda kv: -kv[1])[:limit]
+            # "Maxwell Pl" on the sheet, "East Maxwell Place" in TIGER (gridded cities prefix every street, drawings
+            # often do not): the prefixed forms of a name that matched outright are the same street name
+            extra = []
+            if not m:
+                for name, sc in top:
+                    if sc >= 97:
+                        for d in ("NORTH", "SOUTH", "EAST", "WEST", "NORTHEAST", "NORTHWEST", "SOUTHEAST", "SOUTHWEST"):
+                            v = f"{d} {name}"
+                            if v in self.name_to_iids and v not in out:
+                                extra.append((v, 96.0))
+            if not top and not m and len(q.split()) >= 2:
+                for d in ("NORTH", "SOUTH", "EAST", "WEST"):
+                    v = f"{d} {q}"
+                    if v in self.name_to_iids:
+                        extra.append((v, 96.0))
+            if not top and not extra:
+                # "Talkeetna Spur Rd" on the sheet, "S Talkeetna Spr" in TIGER: a road known by its name without the
+                # street type, with or without a direction (TIGER abbreviates Spur as Spr)
+                mt = re.match(r"^(.{5,}) (ROAD|STREET|AVENUE|DRIVE|HIGHWAY|LANE|WAY|BOULEVARD)$", q)
+                if mt and len(mt.group(1).split()) >= 2:
+                    for base in dict.fromkeys((mt.group(1), re.sub(r"\bSPUR$", "SPR", mt.group(1)))):
+                        for d in ("", "NORTH ", "SOUTH ", "EAST ", "WEST "):
+                            if d + base in self.name_to_iids:
+                                extra.append((d + base, 95.0))
+            return top + extra
         return sorted(out.items(), key=lambda kv: -kv[1])[:limit]
 
     def match_place(self, text: str, limit: int = 3, cutoff: float = 88):

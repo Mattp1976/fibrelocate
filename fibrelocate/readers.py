@@ -119,6 +119,19 @@ def _title_info(panel_texts):
                 if m and 10 <= int(m.group(1)) <= 99:
                     scale = int(m.group(1)) * 12
                     break
+    if scale is None:                      # a form-style title block: "HORIZONTAL:" in one field, "50'" in the next
+        for t in panel_texts:
+            if not re.search(r"HORIZ", t.text, re.I):
+                continue
+            for u in panel_texts:
+                if u is t or abs(u.cy - t.cy) > 0.9 * max(t.size, u.size) or not 0 < u.cx - t.cx < 14 * max(t.size, 4):
+                    continue
+                m = re.fullmatch(r"\s*(?:1\s*(?:\"|''|IN\.?)?\s*=\s*)?(\d{2,3})\s*(?:'|FT\.?|FEET)\s*", u.text, re.I)
+                if m and 10 <= int(m.group(1)) <= 400:
+                    scale = int(m.group(1)) * 12
+                    break
+            if scale:
+                break
     joined = " ".join(lines).upper()
     schem = ("SCHEMATIC" in joined) or ("NOT TO SCALE" in joined) or ("N.T.S" in joined) or \
         bool(re.search(r"\bNTS\b", joined))
@@ -766,6 +779,53 @@ def _pdf_texts(page, f):
             w, h = x1 - x0, y1 - y0
             L = (w - size * s_) / max(c, 1e-3) if c >= s_ else (h - size * c) / max(s_, 1e-3)
             texts.append(Text(s, (x0 + x1) / 2, (y0 + y1) / 2, ang, size, max(L, size), x0, y0, x1, y1, 100.0, "pdf"))
+    return _join_fragments(texts)
+
+
+def _join_fragments(texts):
+    """Some CAD exports break one label into pieces ("DELA" + "- WARE ST(50')", "DELAWARE" + "ST"): join pieces that
+    continue each other on the same baseline."""
+    if len(texts) < 2 or len(texts) > 6000:
+        return texts
+    from scipy.spatial import cKDTree
+    for _ in range(3):
+        d = np.array([[math.cos(t.angle), -math.sin(t.angle)] for t in texts])
+        c = np.array([[t.cx, t.cy] for t in texts])
+        half = np.array([t.length / 2 for t in texts])[:, None]
+        start, end = c - d * half, c + d * half
+        tree = cKDTree(start)
+        used, out, merged = set(), [], False
+        for i in np.argsort([-t.length for t in texts]):
+            if i in used:
+                continue
+            a = texts[i]
+            best = None
+            for j in tree.query_ball_point(end[i], 1.8 * a.size):
+                b = texts[j]
+                if j == i or j in used or len(a.text) + len(b.text) > 40:
+                    continue
+                if abs(math.remainder(a.angle - b.angle, 2 * math.pi)) > 0.09 or not 0.7 < a.size / max(b.size, 1e-6) < 1.4:
+                    continue
+                v = start[j] - end[i]
+                gap, perp = float(v @ d[i]), abs(float(v[0] * -d[i][1] + v[1] * d[i][0]))
+                if -0.5 * a.size <= gap <= 1.6 * a.size and perp < 0.45 * a.size and (best is None or gap < best[1]):
+                    best = (j, gap)
+            if best is None:
+                continue
+            j, gap = best
+            b = texts[j]
+            bt = b.text.lstrip()
+            txt = a.text.rstrip() + bt.lstrip("- ") if bt.startswith("-") else \
+                a.text.rstrip() + ("" if gap < 0.3 * a.size else " ") + bt
+            x0, y0, x1, y1 = min(a.x0, b.x0), min(a.y0, b.y0), max(a.x1, b.x1), max(a.y1, b.y1)
+            cc = (start[i] + end[j]) / 2
+            out.append(Text(txt, float(cc[0]), float(cc[1]), a.angle, a.size, float(np.hypot(*(end[j] - start[i]))),
+                            x0, y0, x1, y1, 100.0, "pdf"))
+            used.update((int(i), int(j)))
+            merged = True
+        texts = [t for k, t in enumerate(texts) if k not in used] + out
+        if not merged:
+            break
     return texts
 
 

@@ -634,8 +634,32 @@ def base_linework(img_wb, frame_mask, exclude_mask, px_mm, max_pts=24000, rng=No
     n, lab_cc, stats, _ = cv2.connectedComponentsWithStats(ink, 8)
     small = (stats[:, cv2.CC_STAT_WIDTH] < 2.5 * px_mm) & (stats[:, cv2.CC_STAT_HEIGHT] < 2.5 * px_mm)
     ink[small[lab_cc]] = 0
+    # Roads drawn as filled grey areas (no edge lines): a fill has no meaningful skeleton, its OUTLINE is the kerb.
+    edge_pts = np.zeros((0, 2))
+    k = max(3, int(round(1.2 * px_mm)) | 1)
+    shade = ((L < 228) & (chroma < 20) & (frame_mask > 0)).astype(np.uint8)      # pavement is often a pale grey fill
+    fills = cv2.morphologyEx(shade, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    if fills.any():
+        nf, lf, sf, _ = cv2.connectedComponentsWithStats(fills, 8)
+        big = (np.maximum(sf[:, cv2.CC_STAT_WIDTH], sf[:, cv2.CC_STAT_HEIGHT]) >= 12 * px_mm) & (sf[:, cv2.CC_STAT_AREA] >= (4 * px_mm) ** 2)
+        big[0] = False
+        if big.any():
+            fm = big[lf].astype(np.uint8)
+            fm = cv2.dilate(fm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+            ink[fm > 0] = 0
+            cs, _ = cv2.findContours(fm, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
+            e = [c[:, 0, :].astype(float) for c in cs if len(c) >= 8 * px_mm]
+            if e:
+                e = np.vstack(e)
+                h_, w_ = ink.shape
+                inside = (e[:, 0] > 2) & (e[:, 1] > 2) & (e[:, 0] < w_ - 3) & (e[:, 1] < h_ - 3)
+                e = e[inside]
+                e = e[frame_mask[e[:, 1].astype(int), e[:, 0].astype(int)] > 0]
+                edge_pts = e[::2]
     sk = skeletonize(ink > 0)
     pts = np.argwhere(sk)[:, ::-1].astype(float)        # (u, v)
+    if len(edge_pts):
+        pts = np.vstack([pts, edge_pts])
     rng = rng or np.random.default_rng(0)
     if len(pts) > max_pts:
         # base maps draw kerbs dark and parcel / lot lines screened (lighter): when thinning, keep the dark first

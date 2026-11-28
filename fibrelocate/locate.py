@@ -53,7 +53,7 @@ _US_STATE_NAMES = {v[1].upper(): k for k, v in _USS.items()}
 ID_LIKE = re.compile(r"^[A-Z]{1,4}[- ]?\d{2,5}$|^[A-Z]{1,4}\d{0,3}-[A-Z]{0,2}\d{2,5}[A-Z]?$|^[A-Z]{1,4}\d{1,3}-\w{2,6}$", re.I)     # "MH-204", "SC1-H011A"
 # construction notes on telecom drawings: never a street ("SPLICE POINT" ~ Price Point, "TEST STATION" ~ West Station)
 ANNOTATION = re.compile(r"\b(SPLICE|TEST STATION|PULL|REEL|COIL|SLACK|HAND ?HOLE|HH|CONDUIT|INNERDUCTS?|BORE|EXCAVATE|"
-                        r"INTERCEPT|FOC|MARKER|PEDESTAL|RISER)\b", re.I)
+                        r"INTERCEPT|FOC|MARKER|PEDESTAL|RISER|LASH|DOWN GUY|HDPE|PVC)\b|\b\d{1,4}F\b", re.I)
 
 
 def street_observations(R, texts):
@@ -66,8 +66,13 @@ def street_observations(R, texts):
         if getattr(t, "source", "") == "route-ocr":     # quantities read along cables are not street names
             continue
         s = t.text.strip()
+        s = re.sub(r"\s*\(\s*\d{1,3}\s*(?:'|FT\.?)?\s*(?:R\.?/?O\.?/?W\.?|WIDE)?\s*\)\s*$", "", s, flags=re.I)   # "DELAWARE ST(50')": its width
         letters = sum(c.isalpha() for c in s)
-        if letters < 4 or ID_LIKE.match(s) or NON_STREET.match(s) or ANNOTATION.search(s) or (norm_name(s) or "") in SHEET_WORDS:
+        nn = (norm_name(s.strip("()[]. ")) or "")
+        if s.strip().startswith("(") and s.strip().endswith(")"):
+            continue                                     # "(CONCRETE)", "(ASPHALT)": a note under a street name
+        if letters < 4 or ID_LIKE.match(s) or NON_STREET.match(s) or ANNOTATION.search(s) or nn in SHEET_WORDS \
+                or nn in GENERIC_WORDS or (R.region == "us" and (R.norm(s) or "") in GENERIC_WORDS):
             continue
         if R.region == "us" and (_US_STATE_NAMES.get(s.upper().strip(" .,")) or re.search(r"\b(COUNTY|PARISH|BOROUGH)\s*$", s, re.I)):
             continue                                   # title-block geography, not a street label
@@ -81,7 +86,8 @@ def street_observations(R, texts):
         if not m:
             continue
         # an exact name match makes the near-miss alternatives noise; otherwise keep close runners-up
-        m = [x for x in m if x[1] >= (100 if m[0][1] >= 99.5 else m[0][1] - 4)]
+        # (the direction-prefixed forms of an exact match, scored 96, are the same street name and stay)
+        m = [x for x in m if x[1] >= (100 if m[0][1] >= 99.5 else m[0][1] - 4) or (x[1] == 96.0 and x[0].endswith(m[0][0]))]
         top = m[0][0]
         if top in seen:                        # same street labelled twice: keep both positions but one vote
             seen[top].append(t)
@@ -392,7 +398,7 @@ def label_consistency(R, obs, H, tol=14.0, ang_tol_deg=30.0, directional=False):
     ok, on, along = 0, 0, 0
     tol_a = math.radians(ang_tol_deg)
     for o, p in zip(obs, P):
-        names = [n for n, _ in o["matches"][:2]]
+        names = match_names(o)
         sel = roads[has_name(roads, names)]
         if not len(sel):
             continue
@@ -480,26 +486,48 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     modes = ("casing", "centre")
     pf = None
     geo_tried = False
+    geo_scale_tried = False
     for (cx, cy, sup, nl) in cands[:3]:
         progress("Locking the drawing to the roads")
         hyps = hough_anchor(R, obs, (cx, cy), scales)
         if len(anchors) >= 2 and not geo_tried:      # two written coordinates fix scale, rotation and position
             geo_tried = True
             A = np.array([a for a, _ in anchors]); B = np.array([b for _, b in anchors])
-            if np.ptp(A, axis=0).max() > 200 and np.ptp(B, axis=0).max() > 5:
+            if np.ptp(A, axis=0).max() > 200 and np.ptp(B, axis=0).max() > 40:     # too close together says nothing of scale
                 Hg = fit_similarity(A, B)
                 Hg = Hg[0] if isinstance(Hg, tuple) else Hg
                 sg, pg, tg = decompose_similarity(Hg)
                 hyps = [dict(s=sg, psi=pg % (2 * math.pi), t=tg, support=9.0, nlab=len(anchors), H=Hg)] + hyps
                 log.append(f"pose hypothesis from the written coordinates (1:{sg / ir.unit_m:.0f})" if ir.unit_m else
                            "pose hypothesis from the written coordinates")
+        if anchors and not geo_scale_tried and ir.scale_hint and ir.unit_m and not ir.is_schematic:
+            # written coordinates + the stated scale: with two or more, the turn comes from them too (their labels
+            # sit an inch from the kit they describe, so the stated scale is steadier than one fitted to them);
+            # with one, try the sheet north-up and at each quarter turn. The roads and street names then decide.
+            geo_scale_tried = True
+            sg = float(ir.scale_hint * ir.unit_m)
+            A = np.array([a for a, _ in anchors], float); B = np.array([b for _, b in anchors], float)
+            turns = []
+            if len(anchors) >= 2 and np.ptp(A, axis=0).max() > 200:
+                a0, b0 = A - A.mean(0), B - B.mean(0)
+                turns.append(math.atan2(float(np.sum(a0[:, 0] * b0[:, 1] - a0[:, 1] * b0[:, 0])),
+                                        float(np.sum(a0[:, 0] * b0[:, 0] + a0[:, 1] * b0[:, 1]))))
+            turns += [0.0, math.pi / 2, math.pi, -math.pi / 2]
+            extra = []
+            for pg in turns:
+                Rm = np.array([[math.cos(pg), -math.sin(pg)], [math.sin(pg), math.cos(pg)]])
+                tg = B.mean(0) - sg * (Rm @ A.mean(0))
+                extra.append(dict(s=sg, psi=pg % (2 * math.pi), t=tg, support=6.0, nlab=max(2, len(anchors)),
+                                  H=similarity(sg, pg, tg), geo=True))
+            hyps = extra + hyps
+            log.append(f"pose hypotheses from the written coordinates at the stated 1:{ir.scale_hint:.0f}")
         log.append(f"candidate area ({cx:.0f},{cy:.0f}) support={sup:.2f} labels={nl}: {len(hyps)} pose hypotheses")
         if hyps and pf is None and len(ir.base_pts) >= 60:
             pf = paired_fraction(apply(hyps[0]["H"], ir.base_pts))
             if pf < 0.3:
                 modes = ("centre",)
                 log.append(f"base map drawn as centrelines (paired lines {pf:.0%}): fitting to road centrelines")
-        for h in hyps[:6]:
+        for h in [h for h in hyps if h.get("geo")] + [h for h in hyps if not h.get("geo")][:6]:
             tried += 1
             bnds = frame_bounds(h["H"], ir.frame_w, ir.base_pts)
             res_modes = []
@@ -537,6 +565,20 @@ def georeference(R, ir, log=None, hints=None, progress=None):
                 best = cand
         if best is not None and best["inl"] > 0.55 and best["lc"] >= 0.7 and best["hyp"]["nlab"] >= 3:
             break
+    if best is None and anchors and ir.unit_m and len(ir.base_pts) >= 20:
+        # Last resort: the sheet states where it is in latitude and longitude. Put it there, north up, at its stated
+        # scale (or a typical 1"=50'); nothing confirms the turn or the scale, so it is reported as unconfirmed.
+        A = np.array([a for a, _ in anchors], float); B = np.array([b for _, b in anchors], float)
+        sg = float((ir.scale_hint or 600) * ir.unit_m)
+        Hf = similarity(sg, 0.0, B.mean(0) - sg * A.mean(0))
+        log.append("no pose could be confirmed from street names or roads: placed at the coordinates written on the "
+                   "sheet, north up" + ("" if ir.scale_hint else ", at an assumed 1:600") + "; position good to roughly "
+                   "20 to 50 m, turn and scale unconfirmed")
+        return dict(status="uncertain", H=Hf, H_sim=Hf, model="similarity", inlier_frac=0.0, median_resid=float("nan"),
+                    coverage=0.0, fit_quality=0.0, labels_agreeing=0, labels_matched=len(obs), mode="coords",
+                    label_consistency=0.0, metres_per_unit=sg, rotation_deg=0.0, log=log, obs=obs,
+                    resid=np.zeros(0), area=(float(B[:, 0].mean()), float(B[:, 1].mean())), places=places,
+                    coords_only=True)
     if best is None:
         return dict(status="failed", reason="no consistent pose found", log=log, obs=obs)
     # a vector PDF states its scale exactly: if the fit agrees to within 2.5 %, hold the stated scale
@@ -627,6 +669,23 @@ def georeference(R, ir, log=None, hints=None, progress=None):
                 resid=best["d"], area=best["area"], places=places)
 
 
+# words that label what a line or surface IS on a drawing or in its legend; real streets carry these names somewhere
+# ("Concrete St", "Road", "Driveway E"), so they must not vote
+GENERIC_WORDS = {"CONCRETE", "ASPHALT", "GRAVEL", "DIRT", "GRASS", "SIDEWALK", "DRIVEWAY", "DRIVE WAY", "ROAD", "STREET",
+                 "AVENUE", "LANE", "EASEMENT", "MEDIAN", "SHOULDER", "DITCH", "PAVEMENT", "CURB", "GUTTER", "ALLEY",
+                 "RAMP", "BRIDGE", "HIGHWAY", "STATE HIGHWAY", "STATE ROUTE", "BOULEVARD", "RAILROAD", "WATER", "WATER WAY",
+                 "WATERWAY", "CREEK", "RIVER", "PIKE", "CENTER LINE OF ROAD", "CENTERLINE", "TELEPHONE POLE", "STEEL",
+                 "SURFACE", "WALL", "NONE", "COVER SHEET", "BOROUGH STREETS", "LIFTING BOLT", "FENCE", "TREE", "TREES",
+                 "PARKING", "BUILDING", "RESIDENCE", "TRAIL", "PATH", "TRACK", "TRACKS", "FIELD", "POND", "LAKE"}
+
+
+def match_names(o, k=2):
+    """The reference names an observation may be: its best k matches, plus every near-certain one (the
+    direction-prefixed forms of the same street name)."""
+    ms = o["matches"]
+    return list(dict.fromkeys([n for n, _ in ms[:k]] + [n for n, sc in ms if sc >= 95.5]))
+
+
 def names_cross(R, obs, H, tol=14.0, min_deg=25.0):
     """True when street labels that land on their streets name roads running in at least two directions."""
     if not obs:
@@ -635,7 +694,7 @@ def names_cross(R, obs, H, tol=14.0, min_deg=25.0):
     roads = R.roads_in((*(P.min(0) - 60), *(P.max(0) + 60)), margin=200)
     dirs = []
     for o, p in zip(obs, P):
-        sel = roads[has_name(roads, [n for n, _ in o["matches"][:2]])]
+        sel = roads[has_name(roads, match_names(o))]
         if not len(sel):
             continue
         near = sel[shapely.distance(sel.geometry.values, Point(*p)) < tol]
