@@ -1,0 +1,53 @@
+name: tests
+# Regression benchmarks on every push: the synthetic UK and US test sheets, run in parallel on GitHub's machines.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: us
+            ref: data/ref_us_nj
+            testset: testset_us
+            expect: 8
+            build: python -m fibrelocate.build_us --state NJ --raw data/raw_us --out data/ref_us_nj
+          - name: gb
+            ref: data/ref_gb
+            testset: testset
+            expect: 19
+            build: python -m fibrelocate.build_reference --raw data/raw --out data/ref_gb
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: System packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+      - name: Python packages
+        run: pip install -r requirements.txt
+      - name: Reference map (cached)
+        id: ref
+        uses: actions/cache@v4
+        with:
+          path: ${{ matrix.ref }}
+          key: ref-${{ matrix.name }}-${{ hashFiles('fibrelocate/build_reference.py', 'fibrelocate/build_us.py') }}
+      - name: Build the reference map
+        if: steps.ref.outputs.cache-hit != 'true'
+        run: mkdir -p data && ${{ matrix.build }}
+      - name: Benchmark
+        env:
+          FL_KERB: "0"
+          FL_REF: ${{ matrix.ref }}
+          FL_TESTSET: ${{ matrix.testset }}
+          FL_OUT: out/bench_${{ matrix.name }}
+        run: python bench/run_benchmark.py 2>&1 | tee bench.log
+      - name: Check
+        run: python bench/ci_check.py bench.log ${{ matrix.expect }}
