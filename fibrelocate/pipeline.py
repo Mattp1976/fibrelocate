@@ -419,8 +419,8 @@ def describe_accuracy(result, low_conf=False):
         if st != "located":
             out["accuracy_text"] = "Position not confirmed: the street names did not check out. Check it against the map."
         elif low_conf:
-            out["accuracy_text"] = ("Position not confirmed by this sheet's own street names: a few metres at best. "
-                                    "Check it against the map.")
+            out["accuracy_text"] = ("Position not confirmed by this sheet's own street names: it may be out by 10 m or "
+                                    "more along the road. Check it against the map.")
     return out
 
 
