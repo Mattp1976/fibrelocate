@@ -365,7 +365,7 @@ def _fixed_dirs(N, floor=150.0, ratio=0.04):
 # ------------------------------------------------------------------------------------------------------- the fit
 def fit(P_w, H, Q, scale=None, reach=15.0, max_turn=2.0, max_median=0.30, max_split=0.5, min_covered=0.2,
         max_rival=0.8, trust_m=4.0,
-        allow_similarity=True, ref=None):
+        allow_similarity=True, ref=None, strip=False):
     """Fit drawn kerb linework to surveyed kerbs.
 
     P_w : (n, 2) drawing points in W (ideally the black linework only; see kerb_points_from_render)
@@ -389,6 +389,12 @@ def fit(P_w, H, Q, scale=None, reach=15.0, max_turn=2.0, max_median=0.30, max_sp
            and no rival place scoring over max_rival of the best - unless the chosen place is within trust_m of the
            street-map pose and the rival at least twice as far (stats['rival'] says so when this was used).
            A result further than reach + 1 m from H is refused.
+    strip : for a strip-map sheet whose position ALONG its road is already set by something else (stationing, the
+           adjoining sheet). Kerbs along one straight road fix the sheet across the road only, so with strip=True
+           and kerbs running one way, the fit moves the sheet across the road, leaves it where it was along the
+           road, and is accepted on the across-road checks alone (stats['mode'] == 'across'; rival places count
+           only if they differ across the road, i.e. a neighbouring parallel line). Coverage of the kerb map is
+           not asked for: a strip sheet draws one corridor of everything under its frame.
     Limits: the fit only looks within `reach` of H. If H is further off than that, or the kerb pattern repeats (a
            grid of equal blocks) within reach, a wrong place can pass every check here; see bench/kerb_selftest.py.
            When H may be tens of metres off or at the wrong scale (strip sheets; a stated scale that disagrees
@@ -451,6 +457,26 @@ def fit(P_w, H, Q, scale=None, reach=15.0, max_turn=2.0, max_median=0.30, max_sp
                 T, ms, model = S @ T, ms2, "similarity"
                 stats["scale_change"] = round(sc, 5)
                 stats["rot_deg"] = round(math.degrees(math.atan2(T[1, 0], T[0, 0])), 3)
+    across = None
+    if strip and len(fixed) == 1:
+        v = np.asarray(fixed[0], float)
+        v = v / np.hypot(*v)
+        u = np.array([-v[1], v[0]])
+        q_best = cands[0][1]["quality"] if cands else 0.0
+        spread = max([abs(float((np.asarray(c_[1]["at"]) - np.asarray(ms["at"])) @ v)) for c_ in cands
+                      if c_[1]["quality"] >= max_rival * q_best] or [0.0])
+        c = X.mean(0)
+        mv = apply(T, [c])[0] - c
+        Z = np.eye(3)
+        Z[:2, 2] = -float(mv @ u) * u                      # along the road: stay where the stationing put it
+        T2 = Z @ T
+        ms2 = _measure(apply(T2, X), tX, ref)
+        if ms2["median_m"] is not None:
+            for k_ in ("N", "at", "rival_at"):
+                ms2.setdefault(k_, ms.get(k_))
+            T, ms = T2, ms2
+            across = dict(spread=spread, along_left_m=round(abs(float(mv @ u)), 2))
+            stats["mode"] = "across"
     Hk = T @ H
     Xk = apply(T, X)
     c = X.mean(0)
@@ -490,7 +516,12 @@ def fit(P_w, H, Q, scale=None, reach=15.0, max_turn=2.0, max_median=0.30, max_sp
         why.append("few drawn points on kerbs")
     if ms["median_m"] > max_median:
         why.append(f"drawn kerbs sit {ms['median_m']:.2f} m from surveyed ones")
-    if ms["kerb_covered"] < min_covered:
+    if across is not None:
+        stats["across_rival_spread_m"] = round(across["spread"], 2)
+        stats["along_not_moved_m"] = across["along_left_m"]
+        if across["spread"] > 0.8:
+            why.append(f"a parallel line {across['spread']:.1f} m across the road fits almost as well")
+    elif ms["kerb_covered"] < min_covered:
         why.append(f"only {ms['kerb_covered']:.0%} of the kerb map under the sheet has a drawn line on it")
     if stats["moved_m"] > reach + 1.0:
         # The search is a square of +-reach, turned, then settled: it can end up beyond the distance it was asked
@@ -498,13 +529,13 @@ def fit(P_w, H, Q, scale=None, reach=15.0, max_turn=2.0, max_median=0.30, max_sp
         # in between, and it is how a kerb map moved 60 m was once accepted on a sheet of repeating blocks.
         why.append(f"the best position is {stats['moved_m']:.1f} m from the street-map position, outside the "
                    f"{reach:.0f} m searched")
-    if len(fixed) < 2:
+    if len(fixed) < 2 and across is None:
         why.append("kerbs run one way only: position along the road is not fixed")
     if len(use) < 2:
         why.append("too few halves to cross-check")
     elif stats["split_half_m"] > max_split:
         why.append(f"halves disagree by {stats['split_half_m']:.2f} m")
-    if ratio > max_rival:
+    if ratio > max_rival and across is None:
         # A rival place (a road with several parallel kerbs, or blocks that repeat). The street map decides only
         # when it clearly can: the chosen place within trust_m of it and the rival at least twice as far.
         ra = ms.get("rival_at")

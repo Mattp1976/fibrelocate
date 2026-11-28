@@ -68,7 +68,9 @@ def prepare(states):
             by_side.setdefault(m["side"], []).append(m)
     typical = {}
     for side, ms in by_side.items():
-        if len(ms) >= max(3, 0.25 * len(states)):
+        # a short set has few chances to read a label: there one or two readings are enough
+        need = 1 if len(states) <= 4 else 2 if len(states) <= 12 else max(3, 0.25 * len(states))
+        if len(ms) >= need:
             P = np.array([m["p"] for m in ms])
             med = np.median(P, 0)
             if np.median(np.hypot(*(P - med).T)) < 220:          # really a fixed place on the paper
@@ -318,23 +320,21 @@ def station_marks(texts):
     return G or C
 
 
-def station_adjust(states, nxt, log):
-    """Slide sheets that were placed only from a neighbour along their road until the distance across each join
-    equals the distance the stationing writes for it. Sheets that placed themselves from their own street names
-    are left where they are, and the same sum is done across their joins as a check. Returns that check: the
-    disagreements in metres between stationing and placement at joins between self-placed sheets."""
+def _station_slider(states, nxt):
+    """slide(j, i) -> (metres sheet j must move along its road for its stationing to meet sheet i's, road direction)
+    or None; and each sheet's station marks. None when the set has too little stationing."""
     n = len(states)
     marks = [station_marks(st.get("texts")) if st["H"] is not None and st["status"] == "located" else [] for st in states]
     # one series along the set: drop marks far from the run of the others (a misread, another alignment)
     med = [(i, float(np.median([m[2] for m in ms]))) for i, ms in enumerate(marks) if ms]
     if len(med) < 3:
-        return []
+        return None
     I, S = np.array([a for a, _ in med], float), np.array([b for _, b in med])
     slopes = [(S[b] - S[a]) / (I[b] - I[a]) for a in range(len(I)) for b in range(a + 1, len(I))]
     k = float(np.median(slopes))
     b0 = float(np.median(S - k * I))
     if abs(k) < 50:
-        return []
+        return None
     marks = [[m for m in ms if abs(m[2] - (k * i + b0)) < 1.5 * abs(k)] for i, ms in enumerate(marks)]
 
     def slide(j, i):
@@ -365,6 +365,51 @@ def station_adjust(states, nxt, log):
                 out.append(min((want - al, -want - al), key=abs))
         return (float(np.median(out)), nw) if out else None
 
+    return slide, marks
+
+
+def station_outliers(states, nxt, tol=25.0):
+    """Sheets whose placement contradicts the stationing: across a join between two placed sheets the ground
+    distance between station marks is tens of metres from what the marks say. Of the two, the one without another
+    join that agrees is blamed, else the one whose street-name fit was weaker. Returns indices."""
+    ctx = _station_slider(states, nxt)
+    if ctx is None:
+        return []
+    _, marks = ctx
+    ok = lambda i: 0 <= i < len(states) and states[i]["H"] is not None and states[i]["status"] == "located"
+    res = {}
+    for i in range(len(states) - 1):
+        if ok(i) and ok(i + 1) and marks[i] and marks[i + 1]:
+            # the two marks nearest each other in station: straight-line distance against the written one
+            a, b = min(((a, b) for a in marks[i] for b in marks[i + 1]), key=lambda ab: abs(ab[0][2] - ab[1][2]))
+            D = abs(a[2] - b[2]) * 0.3048
+            if D <= 300:
+                d = float(np.hypot(*(apply(states[i]["H"], [a[:2]])[0] - apply(states[i + 1]["H"], [b[:2]])[0])))
+                res[i] = abs(d - D) if d > D else max(0.0, (D - d) - 0.15 * D)     # a bend shortens the straight line
+    good = lambda i: any(res.get(k, 1e9) <= tol for k in (i - 1, i))
+    bad = set()
+    for i, d in res.items():
+        if d <= tol:
+            continue
+        a, b = i, i + 1
+        if good(a) and not good(b):
+            bad.add(b)
+        elif good(b) and not good(a):
+            bad.add(a)
+        else:
+            bad.add(a if states[a].get("inl", 0) < states[b].get("inl", 0) else b)
+    return sorted(bad)
+
+
+def station_adjust(states, nxt, log):
+    """Slide sheets that were placed only from a neighbour along their road until the distance across each join
+    equals the distance the stationing writes for it. Sheets that placed themselves from their own street names
+    are left where they are, and the same sum is done across their joins as a check. Returns that check: the
+    disagreements in metres between stationing and placement at joins between self-placed sheets."""
+    ctx = _station_slider(states, nxt)
+    if ctx is None:
+        return []
+    slide, marks = ctx
     own = [i for i, st in enumerate(states) if st["H"] is not None and st["status"] == "located" and not st.get("chain_only")]
     check = []
     for i in own:
@@ -513,6 +558,14 @@ def solve_set(R, irs, results, rerun, log=None):
         bad, L_ = sequence_outliers(states, s)
         L = L or L_
         bad = sorted(set(bad) | set(join_outliers(states, nxt, L)))
+        if nxt and not rnd:
+            try:                                           # a sheet the stationing contradicts (a strip turned end
+                more = [i for i in station_outliers(states, nxt) if i not in bad]      # for end reads the same)
+                for i in more:
+                    log.append(f"sheet {states[i]['page'] + 1}: its position contradicts the stationing across the join")
+                bad = sorted(set(bad) | set(more))
+            except Exception:
+                pass
         if rnd and not bad:
             break
         for i in bad:

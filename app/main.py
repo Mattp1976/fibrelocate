@@ -514,6 +514,11 @@ def set_placement(st, ir, result, title_scale):
             p = own_placement(result) or dict(how="own", short="from its own street names", text="Placed from its own street names.")
         if frm is not None and p["how"].startswith("neighbour"):
             p["from_sheet"] = frm + 1
+        if st.get("station_moved_m") is not None:
+            p["station_moved_m"] = st["station_moved_m"]
+            p["short"] += "; set along the road by the stationing"
+            p["text"] += (f" Its position along the road is set by the stationing written across the join"
+                          f" (moved {st['station_moved_m']:.0f} m): expect about 3 to 5 m along the road.")
         mv = st.get("snapped_to_coords_m")
         if mv is not None:
             p["moved_m"] = mv
