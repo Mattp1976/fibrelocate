@@ -170,3 +170,85 @@ def refine(img, img_vec, A_px2w, H, epsg, res=0.3, margin=25.0, log=None, url=NA
     info["accepted"] = bool(ok)
     info["debug"] = dict(warped=warped, ortho=ortho, A=A3, src=src[inl], dst=dst[inl])
     return (H2 if ok else None), info
+
+
+def locate_photo(img, img_vec, prior_xy, span_m, epsg, reach=None, log=None, url=NAIP):
+    """Place a sheet that is drawn over an aerial photo by finding that photo in public imagery near `prior_xy`.
+
+    span_m: roughly how much ground the sheet's photo covers along its longer side (from the key map's sheet
+    spacing); the scale is searched from 0.7 to 1.5 times that, the turn all the way round.
+    Returns (H_px, info): H_px maps sheet pixel (u, v) to world metres, or None; info has score, runner_up (the best
+    score at a clearly different place or turn), metres_per_px, rot_deg, distinct (bool).
+    """
+    m = photo_mask(img, img_vec)
+    if m.mean() < 0.08:
+        return None, dict(reason="no photo on the sheet")
+    ys, xs = np.nonzero(m)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    g = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_RGB2GRAY)
+    mk = m[y0:y1, x0:x1]
+    long_px = max(g.shape)
+    reach = reach or max(350.0, 1.3 * span_m)
+    px, py = prior_xy
+
+    def prep(a):
+        return cv2.createCLAHE(2.0, (8, 8)).apply(cv2.GaussianBlur(a, (0, 0), 1.0))
+
+    def search(res, cx, cy, rad, scales, angs):
+        O, _, _, _ = fetch_ortho((cx - rad, cy - rad, cx + rad, cy + rad), epsg, res, url=url)
+        OG = prep(cv2.cvtColor(O, cv2.COLOR_RGB2GRAY))
+        out = []
+        for gs in scales:                                # ground metres per sheet pixel
+            f = gs / res
+            t = cv2.resize(g, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+            tm = cv2.resize(mk, None, fx=f, fy=f, interpolation=cv2.INTER_NEAREST)
+            h, w = t.shape
+            for ang in angs:
+                A = cv2.getRotationMatrix2D((w / 2, h / 2), ang, 1.0)
+                c, s = abs(A[0, 0]), abs(A[0, 1])
+                nw, nh = int(h * s + w * c), int(h * c + w * s)
+                if nw >= OG.shape[1] - 4 or nh >= OG.shape[0] - 4:
+                    continue
+                A[0, 2] += nw / 2 - w / 2
+                A[1, 2] += nh / 2 - h / 2
+                tr = cv2.warpAffine(t, A, (nw, nh))
+                mr = cv2.erode(cv2.warpAffine(tm, A, (nw, nh), flags=cv2.INTER_NEAREST), np.ones((3, 3), np.uint8))
+                if mr.sum() < 400:
+                    continue
+                r = cv2.matchTemplate(OG, prep(tr), cv2.TM_CCOEFF_NORMED, mask=mr.astype(np.float32))
+                r[~np.isfinite(r)] = 0
+                _, mx, _, loc = cv2.minMaxLoc(r)
+                # sheet pixel -> world for this placement
+                S = np.array([[f, 0, -x0 * f], [0, f, -y0 * f], [0, 0, 1.0]])
+                A3 = np.vstack([A, [0, 0, 1.0]])
+                Wd = np.array([[res, 0, cx - rad + loc[0] * res], [0, -res, cy + rad - loc[1] * res], [0, 0, 1.0]])
+                Hpx = Wd @ A3 @ S
+                ctr = apply(Hpx, [[(x0 + x1) / 2, (y0 + y1) / 2]])[0]
+                out.append(dict(score=float(mx), gs=gs, ang=float(ang), H=Hpx, ctr=ctr))
+        out.sort(key=lambda o: -o["score"])
+        return out
+
+    try:
+        g0 = span_m / long_px
+        coarse = search(1.0, px, py, reach + 0.6 * span_m, [g0 * 0.7 * 1.08 ** k for k in range(11)], range(0, 360, 4))
+    except Exception as ex:
+        return None, dict(reason=f"imagery not available ({ex})")
+    if not coarse:
+        return None, dict(reason="photo too large for the search window")
+    b = coarse[0]
+    diff = lambda o: math.hypot(*(o["ctr"] - b["ctr"])) > 0.25 * span_m or \
+        abs(math.remainder(math.radians(o["ang"] - b["ang"]), 2 * math.pi)) > math.radians(15)
+    rival = next((o["score"] for o in coarse[1:] if diff(o)), 0.0)
+    try:                                                 # sharpen the best place: finer turn, scale and pixels
+        fine = search(0.5, float(b["ctr"][0]), float(b["ctr"][1]), 0.75 * span_m,
+                      [b["gs"] * k for k in (0.96, 0.98, 1.0, 1.02, 1.04)], [b["ang"] + d for d in range(-3, 4)])
+        if fine and math.hypot(*(fine[0]["ctr"] - b["ctr"])) < 40:
+            b = dict(fine[0], score=b["score"], fine_score=fine[0]["score"])
+    except Exception:
+        pass
+    info = dict(score=b["score"], runner_up=rival, metres_per_px=b["gs"], rot_deg=b["ang"],
+                distinct=bool(b["score"] >= 0.38 and b["score"] >= 1.05 * rival), fine_score=b.get("fine_score"))
+    if log is not None:
+        log.append(f"photo matched to public imagery: match {b['score']:.2f}, next best elsewhere {rival:.2f}, "
+                   f"{b['gs'] * 100:.1f} cm per sheet pixel" + ("" if info["distinct"] else "; not distinct enough to rely on"))
+    return b["H"], info
