@@ -99,8 +99,9 @@ if __name__ == "__main__":
                 c["failed"] += 1
         for k in tot:
             tot[k] += c[k]
+        kit = sum(by[(s["name"], p)].get("elements", 0) for p in s["plan_pages"] if by[(s["name"], p)].get("status") == "located")
         lines.append(f"{s['name']:18} plan {c['plan']:3}  located {c['located']:3} (right {c['right']}, wrong {c['wrong']}, "
-                     f"unchecked {c['unchecked']})  uncertain {c['uncertain']:2}  failed {c['failed']:2}   {s['kind']}")
+                     f"unchecked {c['unchecked']})  uncertain {c['uncertain']:2}  failed {c['failed']:2}  kit found {kit:3}   {s['kind']}")
     lines.append(f"{'TOTAL':18} plan {tot['plan']:3}  located {tot['located']:3} (right {tot['right']}, wrong {tot['wrong']}, "
                  f"unchecked {tot['unchecked']})  uncertain {tot['uncertain']:2}  failed {tot['failed']:2}")
     txt = "\n".join(lines)

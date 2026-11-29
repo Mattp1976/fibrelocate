@@ -588,7 +588,8 @@ def _inside(quad, x, y):
     return quad is not None and cv2.pointPolygonTest(quad.reshape(-1, 1, 2), (float(x), float(y)), False) >= 0
 
 
-def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, timings, img_vec=None, legend_fallback=None):
+def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, timings, img_vec=None, legend_fallback=None,
+                   marker=None):
     """img_vec: the same page rendered without its embedded pictures (aerial photo backdrops). When given, all the
     vision runs on it; `img` stays the preview."""
     t0 = time.time()
@@ -631,6 +632,13 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
         def in_text(d):
             return any(t.x0 - 2 <= d["u"] <= t.x1 + 2 and t.y0 - 2 <= d["v"] <= t.y1 + 2 for t in texts_all)
         symbols = [d for d in symbols if not in_text(d)]
+    marker_legend = []
+    if marker:
+        # a GIS export: the symbols are glyphs in the file, read exactly; picture matching is not needed
+        inside = lambda u, v: 0 <= int(v) < fmask.shape[0] and 0 <= int(u) < fmask.shape[1] and fmask[int(v), int(u)] > 0
+        msyms, marker_legend = marker_assign(marker[0], marker[1], inside)
+        if msyms:
+            symbols = msyms
     timings["symbols"] = time.time() - t0
     t0 = time.time()
     routes = vision.extract_routes(img_wb, fmask, legend, symbols, px_mm, gray_mode=gray_mode)
@@ -730,6 +738,7 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
     except Exception:
         ir.callouts = []
     ir.px_mm = px_mm
+    ir.marker_legend = marker_legend
     ir.image_vec = img if img_vec is not None else None      # the sheet without its aerial photo
     if img_vec is not None:
         ir.notes.append("Aerial photo backdrop ignored when reading the linework.")
@@ -758,15 +767,131 @@ def make_preview(ir, max_w=1800):
     return ir
 
 
+# GIS exports (ArcGIS) draw every map symbol as a glyph from a marker font: the symbol is a piece of "text"
+SYMBOL_FONT = re.compile(r"^(?:[A-Z]{6}\+)?ESRI(?!North)", re.I)
+
+
+def marker_symbols(page, f):
+    """Kit drawn as marker-font glyphs on a GIS export, read exactly: each glyph (or stack of glyphs at one spot)
+    is a symbol, and the legend row showing the same glyph beside a label says what it is.
+    Returns (symbols, legend): symbols as detections (type, u, v in image px, score 1, size, legend_label);
+    legend as [(label, type, count)] for the notes. Symbols whose legend label names no kit are left out."""
+    import pymupdf as fitz
+    marks, words = [], []
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            for sp in l["spans"]:
+                t = sp["text"].strip()
+                if not t:
+                    continue
+                r = fitz.Rect(sp["bbox"])
+                if page.rotation:
+                    r = r * page.rotation_matrix
+                if SYMBOL_FONT.match(sp.get("font", "")):
+                    if sp["size"] >= 4:
+                        marks.append(dict(key=(sp["font"], t, sp["color"]), cx=(r.x0 + r.x1) / 2 * f,
+                                          cy=(r.y0 + r.y1) / 2 * f, x1=r.x1 * f, size=max(r.width, r.height) * f))
+                else:
+                    words.append((t, r.x0 * f, (r.y0 + r.y1) / 2 * f, r.height * f))
+    if len(marks) < 3:
+        return None
+    # glyphs stacked at one spot make one symbol (a fill and its outline)
+    groups = []
+    for m in sorted(marks, key=lambda m: (round(m["cx"]), round(m["cy"]))):
+        g = next((g for g in groups if abs(g["cx"] - m["cx"]) < 2 and abs(g["cy"] - m["cy"]) < 2), None)
+        if g is None:
+            groups.append(dict(cx=m["cx"], cy=m["cy"], x1=m["x1"], size=m["size"], keys=[m["key"]]))
+        else:
+            g["keys"].append(m["key"])
+            g["x1"], g["size"] = max(g["x1"], m["x1"]), max(g["size"], m["size"])
+    for g in groups:
+        g["key"] = tuple(sorted(map(str, g["keys"])))
+    return groups, words
+
+
+def marker_assign(groups, words, in_map):
+    """Give the marker-font symbols their meaning from the legend: the sample outside the map with a label just to
+    its right. in_map(u, v) -> bool. Returns (symbols on the map that are network kit, [(label, type, count)])."""
+    # legend rows: symbols whose labels start just to their right AND line up in one column (map notes beside a
+    # symbol are scattered; the map frame itself is not relied on, it can be misread)
+    cand = []
+    for g in groups:
+        g["legend"] = False
+        lab = [(abs(cy - g["cy"]), t, x0) for t, x0, cy, h in words
+               if abs(cy - g["cy"]) < 0.6 * max(h, g["size"]) and -0.3 * g["size"] <= x0 - g["x1"] <= 4.0 * g["size"]
+               and len(t) >= 3]                          # the label on the symbol's own line, nearest in height
+        if lab:
+            d, t, x0 = min(lab)
+            cand.append((g, t, x0))
+    meaning = {}
+    found = []
+    if cand:
+        cols = {}
+        for g, t, x0 in cand:
+            cols.setdefault(int(round(x0 / 6.0)), []).append((g, t))
+        merged = {}
+        for k, v in cols.items():                         # neighbouring bins are one column
+            merged.setdefault(min(k2 for k2 in cols if abs(k2 - k) <= 1), []).extend(v)
+        found = []
+        for col in sorted(merged.values(), key=lambda v: -len({g["key"] for g, _ in v})):
+            # a legend column: different symbols stacked closely above one another, symbols and labels aligned
+            col = sorted(col, key=lambda gt: gt[0]["cy"])
+            run = [col[0]]
+            runs = [run]
+            for gt in col[1:]:
+                p_ = run[-1][0]
+                if gt[0]["cy"] - p_["cy"] <= 4.0 * max(gt[0]["size"], p_["size"]) and abs(gt[0]["cx"] - p_["cx"]) < 1.5 * p_["size"]:
+                    run.append(gt)
+                else:
+                    run = [gt]
+                    runs.append(run)
+            for run in runs:
+                if len({g["key"] for g, _ in run}) >= 2 and len(run) == len({g["key"] for g, _ in run}):
+                    found.append(run)
+        # three or more rows make a legend; two alone only when nothing better is on the sheet (two labelled symbols
+        # that happen to line up on the map look the same)
+        best_n = max((len(r) for r in found), default=0)
+        for run in found:
+            if len(run) >= (3 if best_n >= 3 else 2):
+                for g, t in run:
+                    if g["key"] not in meaning:
+                        g["legend"] = True
+                        meaning[g["key"]] = t
+    syms, counts = [], {}
+    for g in groups:
+        label = meaning.get(g["key"])
+        if label is None and len(g["key"]) > 1:
+            # layers drawn on top of one another at one spot (a splice point that is also a handhole): one item,
+            # named by the most specific of the legend rows its glyphs belong to
+            parts = [meaning[(k,)] for k in g["key"] if (k,) in meaning]
+            parts = sorted(parts, key=lambda t: (vision.classify_label(re.sub(r"\([^)]*\)", " ", t), "point") is None, -len(t)))
+            label = parts[0] if parts else None
+        if g.get("legend") or label is None:
+            continue
+        typ = vision.classify_label(re.sub(r"\([^)]*\)", " ", label), "point")
+        counts[(label, typ)] = counts.get((label, typ), 0) + 1
+        if typ is None:
+            continue
+        up = label.upper()
+        status = "existing" if re.search(r"\b(EXISTING|EXIST|CONSTRUCTED)\b", up) else ("new" if re.search(r"\b(NEW|PROPOSED)\b", up) else "")
+        syms.append(dict(type=typ, u=float(g["cx"]), v=float(g["cy"]), score=1.0, angle=0.0, size=float(g["size"]),
+                         entry=-1, status=status, legend_label=label))
+    return syms, [(lab, typ, n) for (lab, typ), n in sorted(counts.items(), key=lambda kv: -kv[1])]
+
+
 def _pdf_texts(page, f):
     import pymupdf as fitz
     texts = []
     for b in page.get_text("dict")["blocks"]:
         for l in b.get("lines", []):
-            s = "".join(sp["text"] for sp in l["spans"]).strip()
+            spans = [sp for sp in l["spans"] if not SYMBOL_FONT.match(sp.get("font", ""))]   # map symbols, not words
+            s = "".join(sp["text"] for sp in spans).strip()
             if not s:
                 continue
             bb, (dx, dy) = l["bbox"], l["dir"]
+            if len(spans) < len(l["spans"]):
+                bx = [sp["bbox"] for sp in spans if sp["text"].strip()]
+                bb = (min(q[0] for q in bx), min(q[1] for q in bx), max(q[2] for q in bx), max(q[3] for q in bx))
             if page.rotation:                   # text geometry comes unrotated; the render is rotated
                 r_ = fitz.Rect(bb) * page.rotation_matrix
                 bb = (r_.x0, r_.y0, r_.x1, r_.y1)
@@ -1036,8 +1161,16 @@ def read_pdf(path, dpi=200, page_no=0):
     timings["load"] = time.time() - t0
     H_mm = page.rect.height / 72 * 25.4
     A = np.array([[1 / px_mm, 0, 0], [0, 1 / px_mm, H_mm], [0, 0, 1.0]])   # W(px, y-up) -> sheet mm
+    try:
+        marker = marker_symbols(page, f)
+    except Exception:
+        marker = None
     ir = _raster_common(img, texts, px_mm, "pdf", A, "sheet_mm", True, timings, img_vec=img_vec,
-                        legend_fallback=(lambda: set_legend(path)) if len(doc) > 1 else None)
+                        legend_fallback=(lambda: set_legend(path)) if len(doc) > 1 else None, marker=marker)
+    ml = getattr(ir, "marker_legend", None)
+    if ml:
+        ir.notes.append("Map symbols read exactly from the file (GIS export): " + "; ".join(
+            f"{n} x {lab}" + ("" if typ else " (not network kit)") for lab, typ, n in ml[:8]))
     ir.page, ir.n_pages = page_no, len(doc)
     if ir.ocr_map is not None:
         # Drawn lettering is read by OCR over the whole render, where road and cable lines run through the names.
