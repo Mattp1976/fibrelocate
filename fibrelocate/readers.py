@@ -142,8 +142,9 @@ def _title_info(panel_texts):
 # OCR for rasters
 # ---------------------------------------------------------------------------
 NON_PLAN_TITLE = re.compile(r"\b(GENERAL NOTES|TYPICAL .*DETAILS?|DETAILS?\s*$|DETAILS?:|SYMBOLOGY|^\s*PROFILES?\s*$|"
-                            r"LEGEND\s*$|TRAFFIC CONTROL|LANE CLOSURE|COVER SHEET|SHEET INDEX|BILL OF MATERIALS|"
-                            r"SPECIFICATIONS|EROSION CONTROL|PLACEMENT GUIDELINES)\b", re.I)
+                            r"LEGENDS?\s*$|TRAFFIC CONTROL|LANE CLOSURE|COVER SHEET|SHEET INDEX|BILL OF MATERIALS|"
+                            r"SPECIFICATIONS|EROSION CONTROL|PLACEMENT GUIDELINES|^\s*TERMINAL SHEET\s*$|"
+                            r"CABLE (AND|&) TAIL|SPLICE (SHEET|DIAGRAM|DETAIL)|SPLITTER (SHEET|TABLE|ASSIGNMENT))\b", re.I)
 LAT_RE = re.compile(r"\bLAT(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,2}\.\d{4,})", re.I)
 LON_RE = re.compile(r"\bLONG?(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,3}\.\d{4,})", re.I)
 PAIR_RE = re.compile(r"(?<![\d.])(-?\d{1,2}\.\d{4,})\s*\u00b0?\s*[,/ ]\s*(-?\d{1,3}\.\d{4,})(?![\d.])")
@@ -729,7 +730,7 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
         big = sorted([t for t in texts_all if len(t.text.strip()) >= 8 and sum(c.isalpha() for c in t.text) >= 6],
                      key=lambda t: -t.size)[:3]
         for t in big:
-            if NON_PLAN_TITLE.search(t.text) and t.size >= 1.5 * float(np.median([x.size for x in texts_all])):
+            if NON_PLAN_TITLE.search(t.text.replace("\xa0", " ")) and t.size >= 1.5 * float(np.median([x.size for x in texts_all])):
                 ir.non_plan = t.text.strip()
                 break
     try:                                   # handhole callout tables (pixel coords; cy_img is the image-space row)
@@ -935,9 +936,16 @@ def lettered_marks(page, f, legend):
     if not legend:
         return []
     want = {k[0] for k in legend}
+    # letters the legend shows in one colour only mean the same thing in any colour (a layer plotted black);
+    # where it shows them in two (red new, blue existing), the colour decides
+    colours = {}
+    for (mk, c) in legend:
+        colours.setdefault(mk, set()).add(c)
     out = []
     seen = []
     for t, x0, y0, x1, y1, sz, col in _view_spans(page):
+        if t in want and (t, col) not in legend and len(colours[t]) == 1 and len(t) >= 2:
+            col = next(iter(colours[t]))
         if t in want and (t, col) in legend:
             cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
             # one mark drawn more than once (overlapping layers): count it once
