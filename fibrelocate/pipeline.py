@@ -55,9 +55,24 @@ def assemble(ir, geo, result):
     H = geo["H"]
     _attach_ids(ir, ir.symbols)
     co_pairs = []
+    if getattr(ir, "callouts", None) and ir.routes:
+        from . import callouts as _co
+        extra = _co.recover(ir.callouts, ir.symbols, ir.routes, ir.px_mm or 7.87)
+        if extra:
+            ir.symbols = list(ir.symbols) + extra
+            result["notes"].append(f"{len(extra)} handhole(s) placed from the end of a callout's leader line, "
+                                   "where the symbol itself was not recognised.")
+        from .chain import station_marks as _marks
+        extra = _co.by_station(ir.callouts, ir.symbols, ir.routes, _marks(ir.map_texts), ir.px_mm or 7.87)
+        if extra:
+            ir.symbols = list(ir.symbols) + extra
+            result["notes"].append(f"{len(extra)} handhole(s) placed from the station written in their table, where "
+                                   "the symbol itself was not recognised. On the sheet these sit within about 1 m "
+                                   "of where the symbol is drawn, 7 m at worst.")
     if getattr(ir, "callouts", None) and ir.symbols:
         from . import callouts as _co
-        co_pairs, leaders = _co.link(ir.callouts, ir.symbols, ir.routes, ir.px_mm or 7.87)
+        from .chain import station_marks as _marks
+        co_pairs, leaders = _co.link(ir.callouts, ir.symbols, ir.routes, ir.px_mm or 7.87, marks=_marks(ir.map_texts))
         if leaders:                                  # leader lines from a table to its handhole are not cable
             ir.routes = [r for i, r in enumerate(ir.routes) if i not in leaders]
         for ti, si, how in co_pairs:

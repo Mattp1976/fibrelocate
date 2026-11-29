@@ -734,7 +734,16 @@ def _raster_common(img, texts_all, px_mm, kind, A_w2dcs, dcs, have_text_layer, t
                 break
     try:                                   # handhole callout tables (pixel coords; cy_img is the image-space row)
         from . import callouts as _co
-        ir.callouts = _co.read_tables([t for t in map_texts if getattr(t, "source", "") != "route-ocr"], px_mm)
+        _own = [t for t in map_texts if getattr(t, "source", "") != "route-ocr"]
+        ir.callouts = _co.read_tables(_own, px_mm)
+        _notes = _co.read_notes(_own, px_mm) if have_text_layer else []
+        if _notes:
+            ir.callouts = ir.callouts + _notes
+            _new = [m for m in _co.note_marks(_own, px_mm, _notes)
+                    if not any(np.hypot(m["x"] - o["x"], m["y"] - o["y"]) < 3 * px_mm for o in ir.symbols)]
+            if _new:
+                ir.symbols = list(ir.symbols) + _new
+                ir.notes.append(f"{len(_new)} handhole(s) read from the lettered marks and note blocks on the sheet.")
     except Exception:
         ir.callouts = []
     ir.px_mm = px_mm
@@ -769,6 +778,106 @@ def make_preview(ir, max_w=1800):
 
 # GIS exports (ArcGIS) draw every map symbol as a glyph from a marker font: the symbol is a piece of "text"
 SYMBOL_FONT = re.compile(r"^(?:[A-Z]{6}\+)?ESRI(?!North)", re.I)
+
+
+
+KIT_WORDS = [
+    (re.compile(r"\b(HAND\s*HOLE|HH|VAULT|MAN\s*HOLE|PULL\s*BOX)\b", re.I), "CH"),
+    (re.compile(r"\b(CABINET|OLT|HUB|SHELTER)\b", re.I), "CAB"),
+    (re.compile(r"\b(PEDESTAL|FIBER PED|FLOWER\s*POT)\b", re.I), "DP"),
+    (re.compile(r"\bSPLICE\s*(CASE|CLOSURE|ENCLOSURE|POINT)\b", re.I), "SC"),
+]
+NOT_KIT = re.compile(r"\b(TRANSFORMER|CONDUIT|DUCT|DETAIL|BORE|METER|SEE SHEET|TYP(ICAL)?\b)", re.I)
+
+
+def leader_notes(page, f):
+    """Kit named by a note with an arrow to it: a short text (often boxed) saying HANDHOLE, CABINET and so on, a
+    leader line from it, and an arrowhead at the thing itself. Read from the file's own lines, so the point is
+    exact. Returns symbols in W (x, y up) at the working resolution."""
+    import pymupdf as fitz
+    R = page.rotation_matrix if page.rotation else fitz.Matrix(1, 1)
+    heads, lines = [], []
+    for d in page.get_drawings():
+        its = d["items"]
+        if not its or any(it[0] != "l" for it in its):
+            continue
+        its = [("l", it[1] * R, it[2] * R) for it in its]      # work in the sheet as viewed
+        pts = [q for it in its for q in it[1:3]]
+        r = d["rect"] * R
+        d = dict(d, rect=r)
+        if d.get("fill") is not None and len(its) in (3, 4) and max(r.width, r.height) < 14 and min(r.width, r.height) > 0.8:
+            heads.append((d, pts))
+        elif d.get("fill") is None and 1 <= len(its) <= 3 and max(r.width, r.height) > 8:
+            chain = [its[0][1]] + [it[2] for it in its]
+            if all(abs(a[2].x - b[1].x) < 0.5 and abs(a[2].y - b[1].y) < 0.5 for a, b in zip(its[:-1], its[1:])):
+                lines.append((d, chain))
+    if not heads or not lines:
+        return []
+    words = []
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            t = " ".join(sp["text"] for sp in l["spans"]).strip()
+            if len(t) >= 2:
+                words.append((t, fitz.Rect(l["bbox"]) * R, l["spans"][0]["size"]))
+    out = []
+    # each arrowhead belongs to the one leader that ends closest to the middle of its base
+    owner = {}
+    for hi, (hd, hp) in enumerate(heads):
+        hr = hd["rect"] + (-1.5, -1.5, 1.5, 1.5)
+        for li, (ld, ch) in enumerate(lines):
+            if (ld.get("color") or ()) != (hd.get("fill") or ()):
+                continue
+            for e in (0, -1):
+                a = ch[e]
+                if hr.contains(a):
+                    far = max(hp, key=lambda q: (q.x - a.x) ** 2 + (q.y - a.y) ** 2)
+                    base = [q for q in hp if (q.x - far.x) ** 2 + (q.y - far.y) ** 2 > 0.25]
+                    if not base:
+                        continue
+                    mx, my = sum(q.x for q in base) / len(base), sum(q.y for q in base) / len(base)
+                    dd = (a.x - mx) ** 2 + (a.y - my) ** 2
+                    if hi not in owner or dd < owner[hi][0]:
+                        owner[hi] = (dd, li, e)
+    best_for_line = {}
+    for hi, (dd, li, e) in owner.items():
+        if (li, e) not in best_for_line or dd < best_for_line[(li, e)][0]:
+            best_for_line[(li, e)] = (dd, hi)
+    for (li, e), (dd, hi) in best_for_line.items():
+        hd, hp = heads[hi]
+        ld, ch = lines[li]
+        for a, b in (((ch[0], ch[-1]),) if e == 0 else ((ch[-1], ch[0]),)):   # a: end at the arrowhead, b: at the note
+            if True:
+                tip = max(hp, key=lambda q: (q.x - a.x) ** 2 + (q.y - a.y) ** 2)
+                near = [(t, r, sz) for t, r, sz in words
+                        if (r + (-1.6 * sz, -1.6 * sz, 1.6 * sz, 1.6 * sz)).contains(b)]
+                if not near:
+                    continue
+                t0, r0, sz0 = min(near, key=lambda w: abs((w[1].x0 + w[1].x1) / 2 - b.x) + abs((w[1].y0 + w[1].y1) / 2 - b.y))
+                # the rest of the same note: lines of the same size stacked against it
+                same = [(t, r) for t, r, sz in words if abs(sz - sz0) < 0.2 * sz0]
+                got, grew = [r0], True
+                block = []
+                while grew and len(block) < 10:
+                    grew = False
+                    for t, r in same:
+                        if t not in block and any((r + (-0.3 * sz0, -1.4 * sz0, 0.3 * sz0, 1.4 * sz0)).intersects(g) for g in got):
+                            block.append(t), got.append(r)
+                            grew = True
+                text = " ".join([t0] + [t for t in block if t != t0])
+                typ = next((ty for rx, ty in KIT_WORDS if rx.search(t0)), None) or \
+                    next((ty for rx, ty in KIT_WORDS if rx.search(text)), None)
+                if typ is None or NOT_KIT.search(t0):
+                    continue
+                q = fitz.Point(tip)
+                st = "existing" if re.search(r"\bEX(IST(ING)?)?\b", text, re.I) else \
+                    ("new" if re.search(r"\b(PROPOSED|NEW|PROP)\b", text, re.I) else None)
+                out.append(dict(type=typ, x=float(q.x * f), y=float(-q.y * f), score=0.9, size=4.0 * f * 72 / 25.4 / 4,
+                                status=st, legend_label=t0[:60].title(), source="note with a leader", note_text=text))
+    keep = []
+    for s_ in out:
+        if not any(o["type"] == s_["type"] and np.hypot(s_["x"] - o["x"], s_["y"] - o["y"]) < 4 for o in keep):
+            keep.append(s_)
+    return keep
 
 
 def marker_symbols(page, f):
@@ -1167,6 +1276,25 @@ def read_pdf(path, dpi=200, page_no=0):
         marker = None
     ir = _raster_common(img, texts, px_mm, "pdf", A, "sheet_mm", True, timings, img_vec=img_vec,
                         legend_fallback=(lambda: set_legend(path)) if len(doc) > 1 else None, marker=marker)
+    try:
+        ln = [m for m in leader_notes(page, f)
+              if not any(o["type"] == m["type"] and np.hypot(m["x"] - o["x"], m["y"] - o["y"]) < 5 * px_mm
+                         for o in ir.symbols)]
+        if ir.frame_w is not None and len(ir.frame_w):
+            fw = np.asarray(ir.frame_w)
+            ln = [m for m in ln if fw[:, 0].min() <= m["x"] <= fw[:, 0].max() and fw[:, 1].min() <= m["y"] <= fw[:, 1].max()]
+        # the same handhole described a second time (in a profile view, say) is not a second handhole
+        ids = [str(c["fields"].get("id")) for c in (ir.callouts or []) if c["fields"].get("id")]
+        ids += [str(c["fields"].get("station")) for c in (ir.callouts or []) if c["fields"].get("station")]
+        ln = [m for m in ln if not any(len(i) >= 4 and i in m.get("note_text", "") for i in ids)]
+        for m in ln:
+            m.pop("note_text", None)
+        if ln and not ir.non_plan:
+            ir.symbols = list(ir.symbols) + ln
+            ir.notes.append(f"{len(ln)} item(s) of kit read from notes with an arrow to them: " +
+                            "; ".join(m["legend_label"] for m in ln[:6]))
+    except Exception:
+        pass
     ml = getattr(ir, "marker_legend", None)
     if ml:
         ir.notes.append("Map symbols read exactly from the file (GIS export): " + "; ".join(
