@@ -825,8 +825,9 @@ def scale_bar(page):
 
 _LETTERED = {}
 MARK_KIT = [
+    (re.compile(r"\b(MST|MULTIPORT)\b", re.I), "DP"),
     (re.compile(r"\b(HAND\s*HOLE|H/H|HH|MAN\s*HOLE|VAULT|PULL\s*BOX)\b", re.I), "CH"),
-    (re.compile(r"\b(FLOWER\s*POT|PEDESTAL|TERMINAL)\b", re.I), "DP"),
+    (re.compile(r"\b(FLOWER\s*POT|PEDESTAL|TERMINAL|MST|MULTIPORT)\b", re.I), "DP"),
     (re.compile(r"\b(CABINET|FDH|CFDH|OLT)\b", re.I), "CAB"),
     (re.compile(r"\bSPLICE\b", re.I), "SC"),
     (re.compile(r"\bPOLE\b", re.I), "POLE"),
@@ -875,8 +876,10 @@ def lettered_legend(path, max_pages=6):
                         r2 = (b0 + b1) / 2 if horiz else (a0 + a1) / 2
                         start = a0 if horiz else b0
                         gap = start - end
-                        if abs(r2 - c_row) < 0.7 * max(sz, sz2) and 0 < gap < 12 * sz2 and sz >= 1.2 * sz2 \
-                                and (best is None or gap < best[0]):
+                        # the mark is drawn as a symbol: clearly larger than its label, or small lettering inside a
+                        # little box or circle (clearly smaller); lettering the same size is a table of abbreviations
+                        if abs(r2 - c_row) < 0.7 * max(sz, sz2) and 0 < gap < (12 if sz > sz2 else 8) * sz2 \
+                                and (sz >= 1.2 * sz2 or sz <= 0.8 * sz2) and (best is None or gap < best[0]):
                             best = (gap, u)
                     if best is None:
                         continue
@@ -907,8 +910,17 @@ def lettered_legend(path, max_pages=6):
                         return False
                     if not _stands(t):
                         continue
-                    out.setdefault((t, col), dict(type=typ, label=label,
-                                                  status="existing" if re.search(r"\bEX(IST(ING)?)?\b\.?", label, re.I) else "new"))
+                    if (t, col) in out and out[(t, col)]["label"] != label:
+                        # one mark under two labels ("NEW ACCESS BOX HH (UG300)" / "... (TIER 22)"): keep what they share
+                        a, b2 = out[(t, col)]["label"].split(), label.split()
+                        k = 0
+                        while k < min(len(a), len(b2)) and a[k] == b2[k]:
+                            k += 1
+                        if k:
+                            out[(t, col)]["label"] = " ".join(a[:k])
+                        continue
+                    out[(t, col)] = dict(type=typ, label=label,
+                                         status="existing" if re.search(r"\bEX(IST(ING)?)?\b\.?", label, re.I) else "new")
             if len(out) >= 2:
                 break
             out = {}                                   # one stray pairing is not a legend
@@ -924,8 +936,14 @@ def lettered_marks(page, f, legend):
         return []
     want = {k[0] for k in legend}
     out = []
+    seen = []
     for t, x0, y0, x1, y1, sz, col in _view_spans(page):
         if t in want and (t, col) in legend:
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            # one mark drawn more than once (overlapping layers): count it once
+            if any(k == (t, col) and abs(cx - a) < 6 and abs(cy - b) < 6 for k, a, b in seen):
+                continue
+            seen.append(((t, col), cx, cy))
             g = legend[(t, col)]
             out.append(dict(type=g["type"], x=float((x0 + x1) / 2 * f), y=float(-(y0 + y1) / 2 * f), score=0.9,
                             size=max(2.0 * sz * f, 12.0), status=g["status"], legend_label=g["label"], source="lettered mark"))

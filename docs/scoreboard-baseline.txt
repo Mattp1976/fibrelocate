@@ -1,12 +1,12 @@
 madison            plan   6  located   6 (right 6, wrong 0, unchecked 0)  uncertain  0  failed  0  kit found  16   survey-based plan set
 denver_verizon     plan   3  located   3 (right 3, wrong 0, unchecked 0)  uncertain  0  failed  0  kit found   5   plan on aerial photo, coordinates printed
-denver_ripple      plan   1  located   1 (right 1, wrong 0, unchecked 0)  uncertain  0  failed  0  kit found   2   site plan
+denver_ripple      plan   1  located   1 (right 1, wrong 0, unchecked 0)  uncertain  0  failed  0  kit found  12   site plan
 pa_rail_crossing   plan   1  located   1 (right 1, wrong 0, unchecked 0)  uncertain  0  failed  0  kit found   0   crossing sketch, coordinates printed
 talkeetna          plan   6  located   0 (right 0, wrong 0, unchecked 0)  uncertain  3  failed  3  kit found   0   strip set, roads as grey fills
 fort_bend          plan   2  located   0 (right 0, wrong 0, unchecked 0)  uncertain  2  failed  0  kit found   0   sketch plan
 seattle_sample     plan   2  located   0 (right 0, wrong 0, unchecked 0)  uncertain  2  failed  0  kit found   0   redacted sample sketch
 portage            plan  12  located   0 (right 0, wrong 0, unchecked 0)  uncertain  0  failed 12  kit found   0   aerial photo strips along a railway, no street names
 anoka              plan   2  located   1 (right 1, wrong 0, unchecked 0)  uncertain  0  failed  1  kit found  71   GIS map sheets
-denver_hyperfiber_ftth plan  12  located  10 (right 10, wrong 0, unchecked 0)  uncertain  2  failed  0  kit found   1   FTTH site plans, 12 sheets on a 3 x 4 grid, addresses and coordinates printed
+denver_hyperfiber_ftth plan  12  located  10 (right 10, wrong 0, unchecked 0)  uncertain  2  failed  0  kit found 208   FTTH site plans, 12 sheets on a 3 x 4 grid, addresses and coordinates printed
 denver_lumen_ftth  plan   7  located   5 (right 5, wrong 0, unchecked 0)  uncertain  2  failed  0  kit found  74   FTTH low-level design: overview and 6 sheets, plots and cable only, no roads drawn
 TOTAL              plan  54  located  27 (right 27, wrong 0, unchecked 0)  uncertain 11  failed 16
