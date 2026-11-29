@@ -107,6 +107,27 @@
     7
    ],
    "kind": "GIS map sheets"
+  },
+  {
+   "name": "denver_hyperfiber_ftth",
+   "file": "hyper60_final.pdf",
+   "state": "co",
+   "plan_pages": [
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25
+   ],
+   "kind": "FTTH site plans, 12 sheets on a 3 x 4 grid, addresses and coordinates printed",
+   "source": "https://www.denvergov.org/media/denverapps/planreview/ (2026-UTIL-0000060 Final Approved Plan Set)"
   }
  ],
  "truth": {
@@ -181,6 +202,66 @@
    "lon": -75.54533,
    "tol_m": 30,
    "source": "checked by eye against the street map; the drawing's own 61 ft + 56 ft dimension agrees with the scale"
+  },
+  "denver_hyperfiber_ftth:14": {
+   "lat": 39.79524,
+   "lon": -104.750812,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
+  },
+  "denver_hyperfiber_ftth:15": {
+   "lat": 39.79512,
+   "lon": -104.74846,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
+  },
+  "denver_hyperfiber_ftth:16": {
+   "lat": 39.796409,
+   "lon": -104.750614,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
+  },
+  "denver_hyperfiber_ftth:17": {
+   "lat": 39.796556,
+   "lon": -104.748622,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
+  },
+  "denver_hyperfiber_ftth:18": {
+   "lat": 39.797785,
+   "lon": -104.751097,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
+  },
+  "denver_hyperfiber_ftth:20": {
+   "lat": 39.795104,
+   "lon": -104.746059,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
+  },
+  "denver_hyperfiber_ftth:21": {
+   "lat": 39.796404,
+   "lon": -104.745949,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
+  },
+  "denver_hyperfiber_ftth:22": {
+   "lat": 39.797713,
+   "lon": -104.746688,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
+  },
+  "denver_hyperfiber_ftth:23": {
+   "lat": 39.79493,
+   "lon": -104.74349,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
+  },
+  "denver_hyperfiber_ftth:24": {
+   "lat": 39.796495,
+   "lon": -104.743542,
+   "tol_m": 30,
+   "source": "sheet C1 checked by eye against the street map; all ten sit on the regular 3 x 4 sheet grid shown on the cover's key map"
   }
  }
 }

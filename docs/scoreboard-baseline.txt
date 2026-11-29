@@ -7,4 +7,5 @@ fort_bend          plan   2  located   0 (right 0, wrong 0, unchecked 0)  uncert
 seattle_sample     plan   2  located   0 (right 0, wrong 0, unchecked 0)  uncertain  2  failed  0  kit found   0   redacted sample sketch
 portage            plan  12  located   0 (right 0, wrong 0, unchecked 0)  uncertain  0  failed 12  kit found   0   aerial photo strips along a railway, no street names
 anoka              plan   2  located   1 (right 1, wrong 0, unchecked 0)  uncertain  0  failed  1  kit found  71   GIS map sheets
-TOTAL              plan  35  located  12 (right 12, wrong 0, unchecked 0)  uncertain  7  failed 16
+denver_hyperfiber_ftth plan  12  located  10 (right 10, wrong 0, unchecked 0)  uncertain  2  failed  0  kit found   1   FTTH site plans, 12 sheets on a 3 x 4 grid, addresses and coordinates printed
+TOTAL              plan  47  located  22 (right 22, wrong 0, unchecked 0)  uncertain  9  failed 16

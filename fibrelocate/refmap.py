@@ -203,7 +203,7 @@ class RefMap:
                     if sc >= 97:
                         for d in ("NORTH", "SOUTH", "EAST", "WEST", "NORTHEAST", "NORTHWEST", "SOUTHEAST", "SOUTHWEST"):
                             v = f"{d} {name}"
-                            if v in self.name_to_iids and v not in out:
+                            if v in self.name_to_iids and out.get(v, 0) < 96.0:
                                 extra.append((v, 96.0))
             if not top and not m and len(q.split()) >= 2:
                 for d in ("NORTH", "SOUTH", "EAST", "WEST"):
@@ -219,7 +219,8 @@ class RefMap:
                         for d in ("", "NORTH ", "SOUTH ", "EAST ", "WEST "):
                             if d + base in self.name_to_iids:
                                 extra.append((d + base, 95.0))
-            return top + extra
+            got = {n for n, _ in extra}
+            return [t for t in top if t[0] not in got] + extra
         return sorted(out.items(), key=lambda kv: -kv[1])[:limit]
 
     def match_place(self, text: str, limit: int = 3, cutoff: float = 88):

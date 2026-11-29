@@ -60,6 +60,9 @@ def street_observations(R, texts):
     obs, seen = [], {}
     # the title of a detail drawn beside the map ("KNOB OAK LN." over "NOT TO SCALE") names a street but is not on it
     nts = [t for t in texts if re.search(r"NOT\s+TO\s+SCALE|\bN\.?T\.?S\.?\b", t.text, re.I)]
+    # a house number written on the line above a street name ("20415" over "E 55TH PL") makes the pair an address:
+    # it sits on its parcel, not on the street
+    house = [t for t in texts if re.fullmatch(r"\s*\d{2,6}\s*", t.text) and abs(math.sin(t.angle)) < 0.2]
     for t in texts:
         if any(n is not t and math.hypot(n.cx - t.cx, n.cy - t.cy) < 2.5 * max(t.size, n.size) + 0.15 * t.length for n in nts):
             continue
@@ -67,12 +70,19 @@ def street_observations(R, texts):
             continue
         s = t.text.strip()
         s = re.sub(r"\s*\(\s*\d{1,3}\s*(?:'|FT\.?)?\s*(?:R\.?/?O\.?/?W\.?|WIDE)?\s*\)\s*$", "", s, flags=re.I)   # "DELAWARE ST(50')": its width
+        s2 = re.sub(r"\s*\([^()]{2,40}\)\s*$", "", s)           # "MAXWELL PL(CITY OF DENVER)", "N PICADILLY RD (ASPHALT)"
+        if s2 != s and sum(c.isalpha() for c in s2) >= 4:
+            s = s2
         addr = re.match(r"^\d{1,6}\s+((?:\d+(?:ST|ND|RD|TH)\b|[A-Z])[A-Z0-9 .']{3,})$", s, re.I)
         if addr and re.search(r"\b(ST|STREET|AVE|AVENUE|RD|ROAD|DR|DRIVE|LN|LANE|CT|COURT|BLVD|WAY|PL|PLACE|CIR|TRL|PKWY|HWY)\b",
                               addr.group(1), re.I):
             s = addr.group(1)                            # "10957 BUCHANAN RD NE": a parcel's address names its street
         else:
             addr = None
+        if addr is None and house and abs(math.sin(t.angle)) < 0.2 and any(
+                abs(n.cx - t.cx) < 0.5 * max(t.length, n.length) + t.size and 0.6 * t.size < (n.cy - t.cy) < 2.4 * t.size
+                and abs(n.size - t.size) < 0.3 * t.size for n in house):
+            addr = True
         letters = sum(c.isalpha() for c in s)
         nn = (norm_name(s.strip("()[]. ")) or "")
         if s.strip().startswith("(") and s.strip().endswith(")"):
@@ -86,7 +96,9 @@ def street_observations(R, texts):
         # a near-miss match is only trusted for a wordy name with no numbers in it ("(2-LANE)" is not "2ND LANE",
         # "MEDIAN" is not "MERIDIAN")
         if any(c.isdigit() for c in s) or letters < 9:
-            m = [x for x in m if x[1] >= 97]
+            # (the direction-prefixed forms of a name that matched outright stay: "LISBON ST" is "N LISBON ST" here)
+            sure = [x[0] for x in m if x[1] >= 97]
+            m = [x for x in m if x[1] >= 97 or (x[1] == 96.0 and any(x[0].endswith(" " + b) for b in sure))]
         else:
             m = [x for x in m if x[1] >= 97 or not any(c.isdigit() for c in x[0])]
         if not m:
