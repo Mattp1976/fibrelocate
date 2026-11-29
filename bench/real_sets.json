@@ -169,6 +169,12 @@
       "lon": -104.768498,
       "tol_m": 30,
       "source": "checked by eye against the street map"
+    },
+    "anoka:7": {
+      "lat": 45.168646,
+      "lon": -93.23826,
+      "tol_m": 30,
+      "source": "checked by eye against the street map"
     }
   }
 }

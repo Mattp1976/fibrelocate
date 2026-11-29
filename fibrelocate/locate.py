@@ -67,6 +67,12 @@ def street_observations(R, texts):
             continue
         s = t.text.strip()
         s = re.sub(r"\s*\(\s*\d{1,3}\s*(?:'|FT\.?)?\s*(?:R\.?/?O\.?/?W\.?|WIDE)?\s*\)\s*$", "", s, flags=re.I)   # "DELAWARE ST(50')": its width
+        addr = re.match(r"^\d{1,6}\s+((?:\d+(?:ST|ND|RD|TH)\b|[A-Z])[A-Z0-9 .']{3,})$", s, re.I)
+        if addr and re.search(r"\b(ST|STREET|AVE|AVENUE|RD|ROAD|DR|DRIVE|LN|LANE|CT|COURT|BLVD|WAY|PL|PLACE|CIR|TRL|PKWY|HWY)\b",
+                              addr.group(1), re.I):
+            s = addr.group(1)                            # "10957 BUCHANAN RD NE": a parcel's address names its street
+        else:
+            addr = None
         letters = sum(c.isalpha() for c in s)
         nn = (norm_name(s.strip("()[]. ")) or "")
         if s.strip().startswith("(") and s.strip().endswith(")"):
@@ -91,10 +97,10 @@ def street_observations(R, texts):
         top = m[0][0]
         if top in seen:                        # same street labelled twice: keep both positions but one vote
             seen[top].append(t)
-            obs.append(dict(text=t, matches=m, dup=True))
+            obs.append(dict(text=t, matches=m, dup=True, address=bool(addr)))
             continue
         seen[top] = [t]
-        obs.append(dict(text=t, matches=m, dup=False))
+        obs.append(dict(text=t, matches=m, dup=False, address=bool(addr)))
     return obs
 
 
@@ -186,6 +192,48 @@ def _label_samples(roads, o):
     if len(pts) == 0:
         return None
     return pts, np.mod(np.arctan2(dirs[:, 1], dirs[:, 0]), math.pi)
+
+
+def address_anchor(R, obs, centre, scales, radius=1100.0, cell=20.0):
+    """Hypotheses for a map whose labels are parcel addresses ("10957 BUCHANAN RD NE"): each sits a lot's depth
+    from its street and is written level whatever way the street runs, so the label-on-street vote does not apply.
+    Such maps are GIS exports drawn north up: vote the offset only, coarsely, one vote per street name per cell."""
+    A = [o for o in obs if o.get("address")]
+    if len(A) < 8 or len({o["matches"][0][0] for o in A}) < 3:
+        return []
+    roads = R.roads_in((centre[0] - radius, centre[1] - radius, centre[0] + radius, centre[1] + radius), margin=300)
+    L = []
+    for o in A:
+        smp = _label_samples(roads, o)
+        if smp is not None:
+            L.append((np.array([o["text"].cx, o["text"].cy]), smp[0][::4], o["matches"][0][0]))
+    if len({n for _, _, n in L}) < 3:
+        return []
+    ext = radius + 1500
+    nb = int(2 * ext / cell)
+    hyps = []
+    for sc in scales:
+        per_name = {}
+        for p_, pts, nm in L:
+            t = pts - sc * p_
+            ij = np.floor((t - (np.array(centre) - ext)) / cell).astype(int)
+            ij = np.unique(ij[(ij >= 0).all(1) & (ij < nb).all(1)], axis=0)
+            g = per_name.setdefault(nm, np.zeros((nb, nb), np.float32))
+            if len(ij):
+                np.add.at(g, (ij[:, 1], ij[:, 0]), 1.0)
+        # a name counts by the share of its labels that agree (max 1), smoothed over the lot depth either side
+        tot = np.zeros((nb, nb), np.float32)
+        cnt = {nm: sum(1 for _, _, n in L if n == nm) for nm in per_name}
+        for nm, g in per_name.items():
+            tot += np.minimum(uniform_filter(g, size=7, mode="constant") * 49 / cnt[nm], 1.0)
+        k = int(np.argmax(tot))
+        iy, ix = divmod(k, nb)
+        if tot[iy, ix] < 3:
+            continue
+        t = np.array(centre) - ext + (np.array([ix, iy]) + 0.5) * cell
+        hyps.append(dict(s=sc, psi=0.0, t=t, support=float(tot[iy, ix]) * 2, nlab=int(round(float(tot[iy, ix]))),
+                         H=similarity(sc, 0.0, t), geo=True))
+    return hyps
 
 
 def hough_anchor(R, obs, centre, scales, radius=1100.0, cell=6.0, ang_tol_deg=12.0):
@@ -402,10 +450,14 @@ def label_consistency(R, obs, H, tol=14.0, ang_tol_deg=30.0, directional=False):
         sel = roads[has_name(roads, names)]
         if not len(sel):
             continue
-        near = sel[shapely.distance(sel.geometry.values, Point(*p)) < tol]
+        # an address label sits on its parcel, a lot's depth from the street it names, and is written level
+        near = sel[shapely.distance(sel.geometry.values, Point(*p)) < (max(tol, 70.0) if o.get("address") else tol)]
         if not len(near):
             continue
         on += 1
+        if o.get("address"):
+            along += 1
+            continue
         pts, dirs = sample_lines(near.geometry.values, step=2.0)
         if not len(pts):
             continue
@@ -455,6 +507,10 @@ def stated_scale_ok(ir, H, tol=0.12):
 def georeference(R, ir, log=None, hints=None, progress=None):
     log = log if log is not None else []
     progress = progress or (lambda *a: None)
+    if R.region == "us" and ir.kind != "dxf" and ir.scale_hint in (100, 200, 300, 400) and not getattr(ir, "scale_locked", False):
+        # "Scale: 1:100" on a US street plan is 1 inch = 100 feet; a true 1:100 sheet would span one house
+        log.append(f"stated scale 1:{ir.scale_hint:.0f} read as 1 inch = {ir.scale_hint:.0f} feet (1:{ir.scale_hint * 12:.0f})")
+        ir.scale_hint = ir.scale_hint * 12
     obs = street_observations(R, ir.map_texts)
     if len([o for o in obs if not o["dup"]]) < 3 and getattr(ir, "ocr_map", None):
         try:
@@ -489,7 +545,7 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     geo_scale_tried = False
     for (cx, cy, sup, nl) in cands[:3]:
         progress("Locking the drawing to the roads")
-        hyps = hough_anchor(R, obs, (cx, cy), scales)
+        hyps = address_anchor(R, obs, (cx, cy), scales) + hough_anchor(R, obs, (cx, cy), scales)
         if len(anchors) >= 2 and not geo_tried:      # two written coordinates fix scale, rotation and position
             geo_tried = True
             A = np.array([a for a, _ in anchors]); B = np.array([b for _, b in anchors])
@@ -620,6 +676,12 @@ def georeference(R, ir, log=None, hints=None, progress=None):
         log.append(f"scale held at the stated 1:{ir.scale_hint}")
     log.append(f"self-check: {best['lc']:.0%} of matched street labels sit on their street under the final pose")
     lc_ok = best["lc"] >= 0.75                         # real sheets: 60% of labels on their streets is a wrong pose
+    n_addr = sum(1 for o in obs if o.get("address"))
+    if not lc_ok and n_addr >= 20 and best["lc"] >= 0.6 and len({o["matches"][0][0] for o in obs if o.get("address")}) >= 4:
+        # a parcel map: dozens of addresses on four or more streets agree; the rest are streets the reference
+        # names differently ("Buchanan Rd" / "Buchanan St")
+        lc_ok = True
+        log.append(f"address check: {n_addr} parcel addresses, {best['lc'] * 100:.0f}% beside the street they name")
     ge0 = geo_error(best["H"], anchors)
     if ge0 is not None and ge0 < 25 and best["lc"] >= 0.5:
         lc_ok = True                                   # a written coordinate agrees closely: that outranks stray labels
@@ -697,7 +759,7 @@ def names_cross(R, obs, H, tol=14.0, min_deg=25.0):
         sel = roads[has_name(roads, match_names(o))]
         if not len(sel):
             continue
-        near = sel[shapely.distance(sel.geometry.values, Point(*p)) < tol]
+        near = sel[shapely.distance(sel.geometry.values, Point(*p)) < (max(tol, 70.0) if o.get("address") else tol)]
         if not len(near):
             continue
         pts, dd = sample_lines(near.geometry.values, step=2.0)
