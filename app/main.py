@@ -856,7 +856,14 @@ def process_set(sid):
 
 
 def worker():
+    last_purge = 0.0
     while True:
+        if time.time() - last_purge > 3600:
+            last_purge = time.time()
+            try:
+                purge_old()
+            except Exception:
+                traceback.print_exc()
         jid, kind, payload = Q.get()
         is_set = kind == "set"                 # jid is then a set id: the whole-set pass over one uploaded file
         m = read_json(set_path(jid), {}) if is_set else read_json(os.path.join(JOBS, jid, "meta.json"), {})
@@ -1118,6 +1125,47 @@ def run_set(sid: str):
 def delete_job(jid: str):
     shutil.rmtree(jdir(jid), ignore_errors=True)
     return dict(ok=True)
+
+
+@app.delete("/api/sets/{sid}")
+def delete_set(sid: str):
+    """Delete every sheet of one uploaded file, its stored drawing and the set's record."""
+    rec = read_json(set_path(sid), {})
+    n = 0
+    for j in rec.get("jobs", []):
+        d = os.path.join(JOBS, j)
+        if os.path.isdir(d):
+            shutil.rmtree(d, ignore_errors=True)
+            n += 1
+    try:
+        os.remove(set_path(sid))
+    except OSError:
+        pass
+    return dict(ok=True, deleted=n)
+
+
+RETAIN_DAYS = float(os.environ.get("FL_RETAIN_DAYS", "0") or 0)
+
+
+def purge_old():
+    """With FL_RETAIN_DAYS set, drawings and results older than that are deleted (customer drawings are sensitive
+    infrastructure data and should not be kept longer than needed). Off when unset."""
+    if RETAIN_DAYS <= 0 or not os.path.isdir(JOBS):
+        return 0
+    cut, n = time.time() - RETAIN_DAYS * 86400, 0
+    for name in os.listdir(JOBS):
+        pth = os.path.join(JOBS, name)
+        try:
+            if os.path.isdir(pth) and not name.startswith("_upload_"):
+                m = read_json(os.path.join(pth, "meta.json"), {})
+                if m.get("created", time.time()) < cut and m.get("status") not in ("queued", "running"):
+                    shutil.rmtree(pth, ignore_errors=True)
+                    n += 1
+            elif name.startswith("_set_") and os.path.getmtime(pth) < cut:
+                os.remove(pth)
+        except OSError:
+            pass
+    return n
 
 
 def _stem(meta):

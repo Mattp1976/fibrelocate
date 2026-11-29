@@ -435,7 +435,7 @@ function renderDetail(){
  const info='<div class="blk">'+(r.legend_learned&&r.legend_learned.length?'<div class="note">Legend learned from the sheet: '+r.legend_learned.map(e=>esc(e.label)).join('; ')+'</div>':'')+
  ((r.notes||[]).length?'<div class="note" style="margin-top:6px">'+(r.notes||[]).map(esc).join(' ')+'</div>':'')+
  '<details style="margin-top:8px"><summary>Processing log</summary><pre class="log">'+esc((r.set_log&&r.set_log.length?['Whole-set check:'].concat(r.set_log,['','This sheet on its own:']):[]).concat(r.log||[]).join('\n'))+'</pre></details>'+
- '<div class="row" style="margin-top:10px"><button class="btn sm" id="del" type="button">Remove drawing</button></div></div>';
+ '<div class="row" style="margin-top:10px"><button class="btn sm" id="del" type="button">Remove this sheet</button>'+(m.set&&m.n_pages>1?' <button class="btn sm" id="delset" type="button">Delete the whole file ('+m.n_pages+' sheets)</button>':'')+'</div></div>';
  $('detail').innerHTML=head+(els.length||st==='located'||st==='uncertain'?kit+qty:'')+fix+(cur.features&&cur.features.features.length?exp:'')+info;
  renderKit();renderQty();
  for(const c of document.querySelectorAll('.filters input'))c.onchange=()=>{c.checked?filt.types.add(c.dataset.t):filt.types.delete(c.dataset.t);refresh()};
@@ -447,6 +447,7 @@ function renderDetail(){
  const rs=$('restate');if(rs)rs.onclick=async()=>{await fetch('/api/jobs/'+m.id+'/rerun',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hint:$('rhint').value,state:r.state_hint})});await loadJobs();select(m.id)};
  for(const b of document.querySelectorAll('[data-x]'))b.onclick=async()=>{if(dirty)await save();window.location.href='/api/jobs/'+m.id+'/export/'+b.dataset.x};
  $('del').onclick=async()=>{if(!window.confirm||true){await fetch('/api/jobs/'+m.id,{method:'DELETE'});sel=null;cur=null;$('detail').innerHTML='<div class="pad note">Removed.</div>';kitLayer.clearLayers();routeLayer.clearLayers();if(overlay){map.removeLayer(overlay);overlay=null}loadJobs()}};
+ const ds=$('delset');if(ds)ds.onclick=async()=>{ds.disabled=true;ds.textContent='Deleting…';await fetch('/api/sets/'+m.set,{method:'DELETE'});sel=null;cur=null;$('detail').innerHTML='<div class="pad note">The whole file and all its sheets were deleted.</div>';kitLayer.clearLayers();routeLayer.clearLayers();approxLayer.clearLayers();if(overlay){map.removeLayer(overlay);overlay=null}loadJobs()};
 }
 function renderKit(){
  const k=$('kit');if(!k)return;
