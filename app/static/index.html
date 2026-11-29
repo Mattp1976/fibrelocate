@@ -406,7 +406,8 @@ function renderDetail(){
  (m.accuracy?accBox(m.accuracy):'')+
  (m.set_busy?'<p class="note"><span class="spin"></span>'+esc(m.set_busy)+'. Its position may still change.</p>':'')+
  (m.kit_check&&!m.set_busy?'<div class="howbox"><b>Kit check (whole set)</b><br>Against the bill of materials on the set\'s cover:'+
-   '<table style="width:100%;font-size:12px;margin-top:4px">'+m.kit_check.rows.map(r=>'<tr><td>'+esc(r.desc)+'</td><td style="text-align:right;white-space:nowrap">'+(r.found==null?'<span class="note">not read</span>':((r.found===r.stated?'&#10003; ':'')+r.found+' of '+r.stated))+'</td></tr>').join('')+'</table>'+
+   '<table style="width:100%;font-size:12px;margin-top:4px">'+m.kit_check.rows.map(r=>'<tr><td>'+esc(r.desc)+'</td><td style="text-align:right;white-space:nowrap">'+(r.found==null?'<span class="note">not read</span>':((r.found===r.stated?'&#10003; ':'')+r.found+' of '+r.stated))+'</td></tr>').join('')+
+   (m.kit_check.footage?'<tr><td>Route length (bore + trench)</td><td style="text-align:right;white-space:nowrap">'+m.kit_check.footage.measured.toLocaleString()+' of '+m.kit_check.footage.stated.toLocaleString()+' ft ('+m.kit_check.footage.pct+'%)</td></tr>':'')+'</table>'+
    '<span class="note">Counted across all sheets of the set; items where two sheets overlap are counted once on placed sheets.</span></div>':'')+
  (m.set_note&&!m.set_busy?'<p class="note">'+esc(m.set_note)+' <button class="btn sm" id="setagain" type="button" title="Use this after fixing a sheet by hand or re-running one: the other sheets are placed again from it">Check the set again</button></p>':'')+
  (st==='failed'?'<p class="note">'+esc(r.reason||m.reason||'Could not find a consistent position.')+' Add a town or '+(US()?'ZIP code':'postcode')+' below, or fix it by hand.</p>':'')+

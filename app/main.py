@@ -571,13 +571,20 @@ def kit_check_for_set(jids, log):
     if not path.lower().endswith(".pdf") or not os.path.exists(path):
         return None
     rows = bom.read_bom(path)
-    if not any(r["unit"] == "each" for r in rows):
+    stated_ft, ft_rows = bom.path_footage(rows)
+    if not any(r["unit"] == "each" for r in rows) and stated_ft is None:
         return None
     counts, placed = {}, []
+    lengths = []                                     # (implied scale, measured route feet, located) per map sheet
     for j, m in metas.items():
         res = read_json(os.path.join(JOBS, j, "result.json")) or {}
         if res.get("drawing_type") not in (None, "map-based"):
             continue
+        rb = (res.get("boq") or {}).get("routes") or {}
+        cover = bool(rows) and m.get("page") == rows[0].get("page")     # the bill's own page is the cover
+        if rb and res.get("implied_scale") and not cover:
+            lengths.append((float(res["implied_scale"]), sum(v.get("measured") or 0 for v in rb.values()),
+                            res.get("status") == "located"))
         fc = read_json(os.path.join(JOBS, j, "features.json")) or {}
         feats = [f for f in fc.get("features", []) if f.get("geometry", {}).get("type") == "Point"
                  and not f.get("properties", {}).get("deleted")] if fc else []
@@ -595,14 +602,27 @@ def kit_check_for_set(jids, log):
                 placed.append((lab, xy[0], xy[1], j))
             counts[lab] = counts.get(lab, 0) + 1
     out = bom.compare(rows, counts)
-    if not out:
+    footage = None
+    if stated_ft and lengths:
+        # the set's construction sheets share one scale; the cover and overview are drawn smaller and are left out
+        ref = [sc for sc, _, ok in lengths if ok] or [sc for sc, _, _ in lengths]
+        med = float(np.median(ref))
+        meas = sum(ft for sc, ft, _ in lengths if abs(sc / med - 1) < 0.045)
+        n_sh = sum(1 for sc, _, _ in lengths if abs(sc / med - 1) < 0.045)
+        if meas > 0:
+            footage = dict(stated=round(stated_ft), measured=round(meas), sheets=n_sh, rows=ft_rows,
+                           pct=round(100 * meas / stated_ft))
+    if not out and not footage:
         return None
     bits = []
     for r in out:
         name = re.sub(r"\s+", " ", r["desc"]).strip()
         bits.append(f"{name}: {r['found']} of {r['stated']}" if r["found"] is not None else f"{name}: {r['stated']} stated, not read")
+    if footage:
+        bits.append(f"route footage measured {footage['measured']:,} ft against {footage['stated']:,} ft of "
+                    f"{' + '.join(footage['rows']).lower()} stated ({footage['pct']}%)")
     log.append("kit check: " + "; ".join(bits))
-    return dict(rows=out, note="Kit found against the set's own bill of materials: " + "; ".join(bits) + ".")
+    return dict(rows=out, footage=footage, note="Kit found against the set's own bill of materials: " + "; ".join(bits) + ".")
 
 
 def approx_from_key_map(sid, jids, R, log):

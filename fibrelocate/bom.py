@@ -196,7 +196,7 @@ def read_bom(path, max_pages=3):
                 rows = _from_picture(page)
             except Exception:
                 rows = []
-        rows = [r for r in rows if r["qty"] > 0]
+        rows = [dict(r, page=pno) for r in rows if r["qty"] > 0]
         if len(rows) >= 2:
             return rows
     return []
@@ -238,3 +238,15 @@ def compare(rows, found):
         match[i] = l
     return [dict(desc=r["desc"], stated=int(r["qty"]), found=(found[match[i]] if i in match else None),
                  label=match.get(i)) for i, r in enumerate(each)]
+
+
+PATH = re.compile(r"\b(BORE|BORING|TRENCH|PLOW|PLOUGH|DIRECTIONAL|MICRO\s*-?\s*TRENCH|SAW\s*CUT)\b", re.I)
+
+
+def path_footage(rows):
+    """The length of route the set says will be dug or bored: its bore and trench footage rows added up (not duct
+    or cable, of which several run in one bore). Returns (feet, [descriptions]) or (None, [])."""
+    got = [r for r in rows if r["unit"] == "ft" and PATH.search(r["desc"]) and not re.search(r"\bPIT\b", r["desc"], re.I)]
+    if not got:
+        return None, []
+    return float(sum(r["qty"] for r in got)), [r["desc"] for r in got]
