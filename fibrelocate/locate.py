@@ -799,7 +799,11 @@ def georeference(R, ir, log=None, hints=None, progress=None):
         if ge > 150:
             status = "uncertain"
     if best["hyp"]["nlab"] < 3 and (ge is None or ge > 80) and status == "located" and best["lc"] < 0.99:
-        status = "uncertain"
+        if held and cov >= 0.5 and unique_junction(R, obs, best["H"]):
+            log.append("junction check: the two streets named on the sheet meet at only one place nearby, and the "
+                       "sheet's roads fit there at its stated scale")
+        else:
+            status = "uncertain"
     if status == "located" and prior is None and (ge is None or ge > 80) and not names_cross(R, obs, best["H"]):
         # every street name on the sheet runs the same way (one road, perhaps under two names): the names say which
         # road, not where along it. Charlotte strip sheets naming only "Providence Rd / Highway 16" were "located"
@@ -919,6 +923,34 @@ def names_fit(R, obs, centre, unit_m, radius=900.0, tol=10.0, fixed=None):
         return None
     (on, negmed), H, ok, d = best
     return dict(H=H, on=on, n=len(A), streets=len({k for k, g in zip(keys, ok) if g}), med=-negmed)
+
+
+def unique_junction(R, obs, H, radius=3000.0):
+    """Two street names on a sheet fix it if their streets meet only once in the area: True when the streets named
+    by the labels that land on their street cross at exactly one place within `radius` metres, and the pose puts the
+    labels beside that place."""
+    P = apply(H, [[o["text"].cx, o["text"].cy] for o in obs])
+    c = P.mean(0)
+    roads = R.roads_in((c[0] - radius, c[1] - radius, c[0] + radius, c[1] + radius), margin=50)
+    groups = {}
+    for o, p in zip(obs, P):
+        if o.get("address"):
+            continue
+        sel = roads[has_name(roads, match_names(o))]
+        if len(sel) and float(shapely.distance(sel.geometry.values, Point(*p)).min()) < 14:
+            groups.setdefault(o["matches"][0][0], sel)
+    if len(groups) != 2:
+        return False
+    a, b = [shapely.union_all(g.geometry.values) for g in groups.values()]
+    x = shapely.intersection(a, b)
+    if x.is_empty:
+        return False
+    pts = np.array([[q.x, q.y] for q in getattr(x, "geoms", [x]) if q.geom_type == "Point"])
+    if not len(pts):
+        return False
+    # meeting points more than 60 m apart are separate junctions
+    far = np.hypot(*(pts - pts[0]).T).max()
+    return bool(far < 60 and np.hypot(*(pts[0] - c)) < 400)
 
 
 def match_names(o, k=2):

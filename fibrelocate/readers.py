@@ -141,7 +141,7 @@ def _title_info(panel_texts):
 # ---------------------------------------------------------------------------
 # OCR for rasters
 # ---------------------------------------------------------------------------
-NON_PLAN_TITLE = re.compile(r"\b(GENERAL NOTES|TYPICAL .*DETAILS?|DETAILS?\s*$|DETAILS?:|SYMBOLOGY|"
+NON_PLAN_TITLE = re.compile(r"\b(GENERAL NOTES|TYPICAL .*DETAILS?|DETAILS?\s*$|DETAILS?:|SYMBOLOGY|^\s*PROFILES?\s*$|"
                             r"LEGEND\s*$|TRAFFIC CONTROL|LANE CLOSURE|COVER SHEET|SHEET INDEX|BILL OF MATERIALS|"
                             r"SPECIFICATIONS|EROSION CONTROL|PLACEMENT GUIDELINES)\b", re.I)
 LAT_RE = re.compile(r"\bLAT(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,2}\.\d{4,})", re.I)
