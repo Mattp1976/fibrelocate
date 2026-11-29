@@ -140,7 +140,7 @@ def assemble(ir, geo, result):
                   inlier_frac=round(geo["inlier_frac"], 3), median_residual_m=round(geo["median_resid"], 2),
                   labels_agreeing=geo.get("labels_agreeing"), labels_matched=geo.get("labels_matched"),
                   rotation_deg=round(math.degrees(psi) % 360, 1), label_consistency=round(geo.get("label_consistency", 0), 3),
-                  coords_only=bool(geo.get("coords_only")),
+                  coords_only=bool(geo.get("coords_only")), names_only=bool(geo.get("names_only")),
                   metres_per_unit=s_, implied_scale=(round(s_ / ir.unit_m) if ir.unit_m else None))
     return result
 

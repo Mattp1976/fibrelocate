@@ -723,6 +723,25 @@ def georeference(R, ir, log=None, hints=None, progress=None):
                f"median residual={best['med']:.2f} m; model={model}; tried {tried} hypotheses")
     if held:
         log.append(f"scale held at the stated 1:{ir.scale_hint}")
+    names_only = False
+    weak = best["lc"] < 0.75 or max(best["inl"], reference_coverage(best["Q"], best["H"], ir)) < 0.35
+    if weak and prior is None and ir.unit_m and not ir.is_schematic:
+        # the drawing may show no roads to lock to (plots and cable only): try the street names alone
+        try:
+            nf = names_fit(R, obs, best["area"], ir.unit_m)
+        except Exception:
+            nf = None
+        if nf and nf["on"] >= max(5, int(math.ceil(0.75 * nf["n"]))) and nf["streets"] >= 4 and names_cross(R, obs, nf["H"]):
+            lc_n = label_consistency(R, obs, nf["H"])
+            if lc_n >= best["lc"]:
+                best.update(H=nf["H"], lc=lc_n)
+                best["hyp"] = dict(best["hyp"], nlab=nf["on"])
+                H_sim = nf["H"].copy()
+                s, psi, t = decompose_similarity(H_sim)
+                names_only = True
+                log.append(f"placed by street names alone: {nf['on']} of {nf['n']} labels on {nf['streets']} streets lie on "
+                           f"their street and run along it (typically {nf['med']:.0f} m off the centreline); the drawing "
+                           f"shows too few roads to lock to (1:{s / ir.unit_m:.0f})")
     log.append(f"self-check: {best['lc']:.0%} of matched street labels sit on their street under the final pose")
     lc_ok = best["lc"] >= 0.75                         # real sheets: 60% of labels on their streets is a wrong pose
     n_addr = sum(1 for o in obs if o.get("address"))
@@ -740,7 +759,7 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     cov = reference_coverage(best["Q"], best["H"], ir)
     fit = max(best["inl"], cov)
     log.append(f"fit: {best['inl']:.0%} of the drawing's linework and {cov:.0%} of the reference roads inside the sheet agree")
-    status = "located" if (fit >= 0.35 and best["hyp"]["nlab"] >= 2 and lc_ok) else "uncertain"
+    status = "located" if ((fit >= 0.35 or names_only) and best["hyp"]["nlab"] >= 2 and lc_ok) else "uncertain"
     if prior is not None:
         fw = np.mean(ir.frame_w, 0) if ir.frame_w is not None else ir.base_pts.mean(0)
         dp = float(np.hypot(*(apply(best["H"], [fw])[0] - np.array(prior[:2]))))
@@ -755,7 +774,10 @@ def georeference(R, ir, log=None, hints=None, progress=None):
         status = "uncertain"                           # two or three names and almost none of the map's roads drawn: a
         log.append("coverage check: too few of the map's roads appear on the sheet for so few street names")  # vicinity sketch
     sc_ok = stated_scale_ok(ir, best["H"])
-    if sc_ok is False:
+    if sc_ok is False and names_only:
+        log.append(f"scale: the sheet states 1:{ir.scale_hint} but its street names fit 1:"
+                   f"{decompose_similarity(best['H'])[0] / ir.unit_m:.0f}; the names are followed")
+    elif sc_ok is False:
         status = "uncertain"
         log.append(f"scale check: the fit gives 1:{decompose_similarity(best['H'])[0] / ir.unit_m:.0f}, but the sheet "
                    f"states 1:{ir.scale_hint}")
@@ -777,7 +799,7 @@ def georeference(R, ir, log=None, hints=None, progress=None):
                 coverage=cov, fit_quality=fit,
                 labels_agreeing=best["hyp"]["nlab"], labels_matched=len(obs), mode=best["mode"], label_consistency=best["lc"],
                 metres_per_unit=s, rotation_deg=math.degrees(psi) % 360, log=log, obs=obs,
-                resid=best["d"], area=best["area"], places=places)
+                resid=best["d"], area=best["area"], places=places, names_only=names_only)
 
 
 # words that label what a line or surface IS on a drawing or in its legend; real streets carry these names somewhere
@@ -788,6 +810,98 @@ GENERIC_WORDS = {"CONCRETE", "ASPHALT", "GRAVEL", "DIRT", "GRASS", "SIDEWALK", "
                  "WATERWAY", "CREEK", "RIVER", "PIKE", "CENTER LINE OF ROAD", "CENTERLINE", "TELEPHONE POLE", "STEEL",
                  "SURFACE", "WALL", "NONE", "COVER SHEET", "BOROUGH STREETS", "LIFTING BOLT", "FENCE", "TREE", "TREES",
                  "PARKING", "BUILDING", "RESIDENCE", "TRAIL", "PATH", "TRACK", "TRACKS", "FIELD", "POND", "LAKE"}
+
+
+def names_fit(R, obs, centre, unit_m, radius=900.0, tol=10.0):
+    """Place a sheet from its street names alone: the turn, scale and position at which the most street labels lie
+    on the street they name and run along it. For drawings whose base map shows plots or nothing at all rather than
+    roads (many GIS exports), where there is no linework to lock to the road map.
+
+    Returns dict(H, on, streets, med) or None. on: labels within `tol` metres of their street and parallel to it;
+    streets: how many different streets those are."""
+    lab = [o for o in obs if not o.get("address")]
+    if len(lab) < 5 or not unit_m:
+        return None
+    roads = R.roads_in((centre[0] - radius, centre[1] - radius, centre[0] + radius, centre[1] + radius), margin=50)
+    if not len(roads):
+        return None
+    A, ang, trees, dirs_, keys = [], [], [], [], []
+    for o in lab:
+        sel = roads[has_name(roads, match_names(o))]
+        if not len(sel):
+            continue
+        pts, dd = sample_lines(sel.geometry.values, step=3.0)
+        if len(pts) < 2:
+            continue
+        A.append([o["text"].cx, o["text"].cy]); ang.append(o["text"].angle)
+        trees.append((cKDTree(pts), pts)); dirs_.append(np.arctan2(dd[:, 1], dd[:, 0])); keys.append(o["matches"][0][0])
+    if len(A) < 5 or len(set(keys)) < 4:
+        return None
+    A = np.asarray(A, float); ang = np.asarray(ang, float)
+    c0 = A.mean(0)
+
+    def score(H):
+        P = apply(H, A)
+        psi = decompose_similarity(H)[1]
+        d = np.empty(len(A)); par = np.zeros(len(A), bool); N = np.empty((len(A), 2))
+        for i, (tr, pts) in enumerate(trees):
+            d[i], k = tr.query(P[i])
+            N[i] = pts[k]
+            da = (ang[i] + psi - dirs_[i][k]) % math.pi
+            par[i] = min(da, math.pi - da) < math.radians(25)
+        return d, par, N
+
+    # Every (scale, turn): each label votes for the shifts that would put it on a stretch of its street running its
+    # way; the shift most labels agree on is a candidate. The best few are then refined on the labels themselves.
+    BIN = 12.0
+    allp = [pts for _, pts in trees]
+    cands = []
+    for ks in range(36):
+        s0 = 450.0 * 1.07 ** ks * unit_m
+        for kpsi in range(120):
+            psi = kpsi * math.pi / 60
+            cs, sn_ = math.cos(psi), math.sin(psi)
+            votes = {}
+            for i in range(len(A)):
+                da = (ang[i] + psi - dirs_[i]) % math.pi
+                m = np.minimum(da, math.pi - da) < math.radians(15)
+                if not m.any():
+                    continue
+                q = allp[i][m]
+                tx = q[:, 0] - s0 * (cs * A[i, 0] - sn_ * A[i, 1])
+                ty = q[:, 1] - s0 * (sn_ * A[i, 0] + cs * A[i, 1])
+                cells = set(zip(np.floor(tx / BIN).astype(int).tolist(), np.floor(ty / BIN).astype(int).tolist()))
+                for c in cells:
+                    votes.setdefault(c, set()).add(keys[i] + "#" + str(i))
+            if not votes:
+                continue
+            c, v = max(votes.items(), key=lambda kv: len(kv[1]))
+            if len(v) >= 4:
+                cands.append((len(v), s0, psi, (c[0] + 0.5) * BIN, (c[1] + 0.5) * BIN))
+    cands.sort(reverse=True)
+    best = None
+    for nv, s0, psi, tx, ty in cands[:12]:
+        H = similarity(s0, psi, np.array([tx, ty]))
+        for it in range(10):
+            d, par, N = score(H)
+            w = (d < (40 if it < 4 else 20)) & par
+            if w.sum() < 4:
+                break
+            Hn = fit_similarity(A[w], N[w])
+            Hn = Hn[0] if isinstance(Hn, tuple) else Hn
+            sn = decompose_similarity(Hn)[0]
+            if not (0.6 * s0 < sn < 1.6 * s0):
+                break
+            H = Hn
+        d, par, N = score(H)
+        ok = (d < tol) & par
+        cand = (int(ok.sum()), -float(np.median(d)))
+        if best is None or cand > best[0]:
+            best = (cand, H, ok, d)
+    if best is None:
+        return None
+    (on, negmed), H, ok, d = best
+    return dict(H=H, on=on, n=len(A), streets=len({k for k, g in zip(keys, ok) if g}), med=-negmed)
 
 
 def match_names(o, k=2):

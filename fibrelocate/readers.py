@@ -902,7 +902,10 @@ def leader_notes(page, f):
                 while grew and len(block) < 10:
                     grew = False
                     for t, r in same:
-                        if t not in block and any((r + (-0.3 * sz0, -1.4 * sz0, 0.3 * sz0, 1.4 * sz0)).intersects(g) for g in got):
+                        # the same note: stacked against it and starting or centred where it does
+                        if t not in block and any((r + (-0.3 * sz0, -1.4 * sz0, 0.3 * sz0, 1.4 * sz0)).intersects(g) and
+                                                  (abs(r.x0 - g.x0) < 1.5 * sz0 or abs((r.x0 + r.x1) - (g.x0 + g.x1)) < 3 * sz0)
+                                                  for g in got):
                             block.append(t), got.append(r)
                             grew = True
                 text = " ".join([t0] + [t for t in block if t != t0])
