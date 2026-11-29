@@ -850,7 +850,7 @@ def _view_spans(page):
     return out
 
 
-def lettered_legend(path, max_pages=6):
+def lettered_legend(path, max_pages=10):
     """Kit that a drawing set marks with letters ("HH", "FP", "P", "MH"), learned from its legend: a legend row whose
     symbol is a short lettered mark and whose label names a kind of kit. Returns {(mark, colour): dict(type, label,
     status)}; empty when the set has no such legend."""
@@ -864,6 +864,17 @@ def lettered_legend(path, max_pages=6):
             sp = _view_spans(doc[pno])
             if not any(re.fullmatch(r"LEGENDS?|SYMBOL(OGY)?\s*LEGEND|SYMBOLS", t, re.I) for t, *_ in sp):
                 continue
+            # every row where the same letters sit beside a kit label, whatever their size: a mark the legend gives
+            # for both new and existing kit cannot tell them apart on the sheet
+            both = {}
+            for t, x0, y0, x1, y1, sz, col in sp:
+                if not re.fullmatch(r"[A-Z]{1,4}", t):
+                    continue
+                for u, a0, b0, a1, b1, sz2, _ in sp:
+                    if len(u) >= 4 and abs((b0 + b1) / 2 - (y0 + y1) / 2) < 0.7 * max(sz, sz2) and 0 < a0 - x1 < 8 * sz2 \
+                            and any(rx.search(u) for rx, _ in MARK_KIT):
+                        both.setdefault((t, col), set()).add(
+                            "existing" if re.search(r"\bEX(IST(ING)?)?\b\.?", u, re.I) else "new")
             # the page may be lettered sideways: rows then run down the page, so try both ways
             for horiz in (True, False):
                 marks = [q for q in sp if re.fullmatch(r"[A-Z]{1,4}", q[0])]
@@ -889,7 +900,7 @@ def lettered_legend(path, max_pages=6):
                         continue
                     # a mark set on a line names the line, and other utilities' plant is not this design's kit
                     if re.search(r"\b(CONDUIT|BORING|BORE|AERIAL|CABLE|DUCT|STRAND|WATER|SEWER|STORM|GAS|ELECTRIC|POWER|"
-                                 r"TELEPHONE|SANITARY|IRRIGATION|TRAFFIC)\b", label, re.I):
+                                 r"TELEPHONE|TELCO|SANITARY|IRRIGATION|TRAFFIC)\b", label, re.I):
                         continue
                     typ = next((ty for rx, ty in MARK_KIT if rx.search(label)), None)
                     if typ is None:
@@ -911,6 +922,10 @@ def lettered_legend(path, max_pages=6):
                         return False
                     if not _stands(t):
                         continue
+                    st_new = "existing" if re.search(r"\bEX(IST(ING)?)?\b\.?", label, re.I) else "new"
+                    if (t, col) in out and out[(t, col)]["status"] != st_new:
+                        out[(t, col)]["ambiguous"] = True       # one mark for both new and existing kit
+                        continue
                     if (t, col) in out and out[(t, col)]["label"] != label:
                         # one mark under two labels ("NEW ACCESS BOX HH (UG300)" / "... (TIER 22)"): keep what they share
                         a, b2 = out[(t, col)]["label"].split(), label.split()
@@ -918,10 +933,15 @@ def lettered_legend(path, max_pages=6):
                         while k < min(len(a), len(b2)) and a[k] == b2[k]:
                             k += 1
                         if k:
-                            out[(t, col)]["label"] = " ".join(a[:k])
+                            pre = " ".join(a[:k])
+                            if not any(rx.search(pre) for rx, _ in MARK_KIT):     # keep what the mark is
+                                pre += " " + {"CH": "HANDHOLE", "DP": "TERMINAL", "CAB": "CABINET", "SC": "SPLICE",
+                                              "POLE": "POLE"}.get(typ, "")
+                            out[(t, col)]["label"] = pre.strip()
                         continue
                     out[(t, col)] = dict(type=typ, label=label,
                                          status="existing" if re.search(r"\bEX(IST(ING)?)?\b\.?", label, re.I) else "new")
+            out = {k: v for k, v in out.items() if not v.get("ambiguous") and len(both.get(k, ())) < 2}
             if len(out) >= 2:
                 break
             out = {}                                   # one stray pairing is not a legend

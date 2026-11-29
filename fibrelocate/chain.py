@@ -56,6 +56,17 @@ def matchlines(ir):
 OPPOSITE = {"L": "R", "R": "L", "T": "B", "B": "T"}
 
 
+def is_grid(side_sets):
+    """A set laid out as a grid of map tiles rather than a strip along a route: its sheets join on edges at right
+    angles (match lines left or right AND top or bottom). A strip only ever joins on opposite edges.
+    side_sets: per sheet, the edges its match lines are on."""
+    with_ml = [set(x) for x in side_sets if x]
+    if len(with_ml) < 2:
+        return False
+    perp = sum(1 for x in with_ml if (x & {"L", "R"}) and (x & {"T", "B"}))
+    return perp >= max(2, 0.3 * len(with_ml))
+
+
 def prepare(states):
     """Set-wide facts: fill in match lines a sheet's OCR missed (they sit at the same place on every sheet of a
     set), and work out which side of the paper leads to the next sheet. Returns that side ('R', 'L', 'T', 'B')."""

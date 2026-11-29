@@ -18,6 +18,7 @@ import base64
 import io
 import json
 import os
+import re
 import pickle
 import queue
 import secrets
@@ -550,11 +551,58 @@ def _load_set_sheet(jid):
     ir.preview = ir.image = ir.image_vec = ir.ocr_map = None
     own.pop("placement", None)
     try:
-        n_ml = len(chain.matchlines(ir))             # match lines read on this sheet itself
+        mls = chain.matchlines(ir)                   # match lines read on this sheet itself
     except Exception:
-        n_ml = 0
-    return dict(jid=jid, meta=meta, ir=ir, own=own, cur=cur, title_scale=ir.scale_hint, n_ml=n_ml,
+        mls = []
+    n_ml, sides = len(mls), sorted({m["side"] for m in mls})
+    return dict(jid=jid, meta=meta, ir=ir, own=own, cur=cur, title_scale=ir.scale_hint, n_ml=n_ml, sides=sides,
                 own_status=own.get("status"), own_H=own.get("H_w_to_world"))
+
+
+def kit_check_for_set(jids, log):
+    """The set's own bill of materials against the kit found on its sheets, counted once where sheets overlap.
+    Returns dict(rows=[dict(desc, stated, found)], note) or None when the set states no counts the tool can read."""
+    from fibrelocate import bom
+    metas = {j: read_json(os.path.join(JOBS, j, "meta.json"), {}) for j in jids if os.path.isdir(os.path.join(JOBS, j))}
+    if not metas:
+        return None
+    j0 = next(iter(metas))
+    path = os.path.join(JOBS, j0, metas[j0].get("stored") or "")
+    if not path.lower().endswith(".pdf") or not os.path.exists(path):
+        return None
+    rows = bom.read_bom(path)
+    if not any(r["unit"] == "each" for r in rows):
+        return None
+    counts, placed = {}, []
+    for j, m in metas.items():
+        res = read_json(os.path.join(JOBS, j, "result.json")) or {}
+        if res.get("drawing_type") not in (None, "map-based"):
+            continue
+        fc = read_json(os.path.join(JOBS, j, "features.json")) or {}
+        feats = [f for f in fc.get("features", []) if f.get("geometry", {}).get("type") == "Point"
+                 and not f.get("properties", {}).get("deleted")] if fc else []
+        items = ([(f["properties"].get("legend_label"), f["properties"].get("status"),
+                   (float(res["elements"][i]["x"]), float(res["elements"][i]["y"])) if i < len(res.get("elements", [])) else None)
+                  for i, f in enumerate(feats)] if feats else
+                 [(e.get("legend_label"), e.get("status"), (float(e["x"]), float(e["y"]))) for e in res.get("elements", [])])
+        for lab, st, xy in items:
+            if not lab:
+                continue
+            if res.get("status") == "located" and xy is not None:
+                # the same item drawn where two sheets overlap is one item
+                if any(l2 == lab and abs(xy[0] - x2) < 1.5 and abs(xy[1] - y2) < 1.5 and j2 != j for l2, x2, y2, j2 in placed):
+                    continue
+                placed.append((lab, xy[0], xy[1], j))
+            counts[lab] = counts.get(lab, 0) + 1
+    out = bom.compare(rows, counts)
+    if not out:
+        return None
+    bits = []
+    for r in out:
+        name = re.sub(r"\s+", " ", r["desc"]).strip()
+        bits.append(f"{name}: {r['found']} of {r['stated']}" if r["found"] is not None else f"{name}: {r['stated']} stated, not read")
+    log.append("kit check: " + "; ".join(bits))
+    return dict(rows=out, note="Kit found against the set's own bill of materials: " + "; ".join(bits) + ".")
 
 
 def approx_from_key_map(sid, jids, R, log):
@@ -623,6 +671,12 @@ def process_set(sid):
         # Only a set joined by match lines is solved as a set. A design pack of separate plans (an overview and
         # details at different scales, say) has nothing tying one sheet to the next: its sheets stay as placed.
         strip = sum(1 for s in sheets_ if s["n_ml"]) >= 2
+        grid = strip and chain.is_grid([s["sides"] for s in sheets_])
+        if grid:
+            # a grid of map tiles: page order says nothing about which sheets adjoin, so the strip solver (which
+            # assumes the next page joins at the far edge) would set good sheets aside. Each stands on its own.
+            strip = False
+            log.append("grid: the sheets join on edges at right angles, so each is placed on its own")
         no_ml = not strip
         runs, run = [], []                           # consecutive pages only: a missing sheet breaks the chain
         for s in sheets_:
@@ -755,11 +809,18 @@ def process_set(sid):
     except Exception:
         traceback.print_exc()
     n = len(jids)
-    note = "No match lines join these sheets, so each one is placed on its own." if no_ml and not err else \
+    grid_note = any(ln.startswith("grid:") for ln in log)
+    note = ("These sheets are tiles of one map grid, so each one is placed on its own." if grid_note else
+            "No match lines join these sheets, so each one is placed on its own.") if no_ml and not err else \
         (f"Whole-set check: {after} of {n} sheets placed ({before} placed on their own before it)"
             + (f"; {low} from an adjoining sheet only (lower confidence)" if low else "")
             + (f"; {aside} set aside as out of sequence" if aside else "") + ".") if not err else \
         "The whole-set check did not finish; each sheet is shown as placed on its own."
+    kc = None
+    try:
+        kc = kit_check_for_set(jids, log)
+    except Exception:
+        traceback.print_exc()
     n_shared = sum(1 for ln in log if "placed at the set's scale" in ln)
     if n_shared and not err:
         note += f" {n_shared} sheet(s) with too few street names were placed at the scale the other sheets agree on."
@@ -767,8 +828,8 @@ def process_set(sid):
         note += f" {n_approx} sheet(s) not placed have an approximate position from the key map on the cover."
     for j in jids:
         if os.path.isdir(os.path.join(JOBS, j)):
-            update_meta(j, set_busy=None, set_note=note)
-    update_set(sid, approximate=n_approx, status="error" if err else "done", error=err, step="done", finished=time.time(), log=log,
+            update_meta(j, set_busy=None, set_note=note, kit_check=kc)
+    update_set(sid, approximate=n_approx, kit_check=kc, status="error" if err else "done", error=err, step="done", finished=time.time(), log=log,
                placed_before=before, placed_after=after, low_confidence=low, set_aside=aside, changed=changed,
                seconds=round(time.time() - t0, 1), note=note)
     return "done"
