@@ -525,6 +525,20 @@ def georeference(R, ir, log=None, hints=None, progress=None):
         places.append(dict(name="lat/long on sheet", score=100.0, x=float(wpt[0]), y=float(wpt[1]), kind="geo", weight=4.0))
     if anchors:
         log.append(f"latitude / longitude written on the sheet: {len(anchors)}")
+    # A street address written on the sheet, looked up in the census address ranges: good to a block, so it seeds
+    # the search and the starting poses but is never used to confirm a result.
+    addr_anchors = []
+    if not anchors and R.region == "us":
+        try:
+            from . import addresses
+            found = addresses.sheet_addresses(R, ir.map_texts, log=lambda m: log.append(str(m)))
+            addr_anchors = [(a, b) for a, b, _ in found]
+            for a, b, txt in found:
+                places.append(dict(name="address on sheet", score=100.0, x=float(b[0]), y=float(b[1]), kind="geo", weight=3.0))
+                log.append(f"address on the sheet looked up: {txt}")
+        except Exception as ex:
+            log.append(f"address look-up skipped ({ex})")
+    seed_anchors = anchors or addr_anchors
     log.append(f"street labels read: {len(ir.map_texts)}; matched to gazetteer: {len(obs)}; place names / postcodes: "
                f"{sorted(set(p['name'] for p in places))}")
     progress("Finding the area from street names")
@@ -556,14 +570,36 @@ def georeference(R, ir, log=None, hints=None, progress=None):
                 hyps = [dict(s=sg, psi=pg % (2 * math.pi), t=tg, support=9.0, nlab=len(anchors), H=Hg)] + hyps
                 log.append(f"pose hypothesis from the written coordinates (1:{sg / ir.unit_m:.0f})" if ir.unit_m else
                            "pose hypothesis from the written coordinates")
-        if anchors and not geo_scale_tried and ir.scale_hint and ir.unit_m and not ir.is_schematic:
+        if seed_anchors and not geo_scale_tried and ir.scale_hint and ir.unit_m and not ir.is_schematic:
             # written coordinates + the stated scale: with two or more, the turn comes from them too (their labels
             # sit an inch from the kit they describe, so the stated scale is steadier than one fitted to them);
             # with one, try the sheet north-up and at each quarter turn. The roads and street names then decide.
             geo_scale_tried = True
             sg = float(ir.scale_hint * ir.unit_m)
-            A = np.array([a for a, _ in anchors], float); B = np.array([b for _, b in anchors], float)
+            A = np.array([a for a, _ in seed_anchors], float); B = np.array([b for _, b in seed_anchors], float)
             turns = []
+            try:                                         # turn the drawing's main line direction onto the roads here
+                from .kerbfit import directions
+                X = ir.base_pts[:: max(1, len(ir.base_pts) // 4000)]
+                tx, _lin = directions(X, radius=12.0)
+                hd, _ = np.histogram(np.mod(np.arctan2(tx[:, 1], tx[:, 0]), math.pi), bins=90, range=(0, math.pi))
+                th_d = (int(np.argmax(gaussian_filter1d(hd.astype(float), 1.5, mode="wrap"))) + 0.5) * math.pi / 90
+                c0 = B.mean(0)
+                rd = R.roads_in((c0[0] - 150, c0[1] - 150, c0[0] + 150, c0[1] + 150), margin=50)
+                if len(rd):
+                    _, dd = sample_lines(rd.geometry.values, step=3.0)
+                    hr, _ = np.histogram(np.mod(np.arctan2(dd[:, 1], dd[:, 0]), math.pi), bins=90, range=(0, math.pi))
+                    hr = gaussian_filter1d(hr.astype(float), 1.5, mode="wrap")
+                    for _ in range(2):
+                        k = int(np.argmax(hr))
+                        if hr[k] <= 0:
+                            break
+                        th_r = (k + 0.5) * math.pi / 90
+                        turns += [th_r - th_d, th_r - th_d + math.pi]
+                        for dk in range(-6, 7):
+                            hr[(k + dk) % 90] = 0
+            except Exception:
+                pass
             if len(anchors) >= 2 and np.ptp(A, axis=0).max() > 200:
                 a0, b0 = A - A.mean(0), B - B.mean(0)
                 turns.append(math.atan2(float(np.sum(a0[:, 0] * b0[:, 1] - a0[:, 1] * b0[:, 0])),
@@ -573,7 +609,7 @@ def georeference(R, ir, log=None, hints=None, progress=None):
             for pg in turns:
                 Rm = np.array([[math.cos(pg), -math.sin(pg)], [math.sin(pg), math.cos(pg)]])
                 tg = B.mean(0) - sg * (Rm @ A.mean(0))
-                extra.append(dict(s=sg, psi=pg % (2 * math.pi), t=tg, support=6.0, nlab=max(2, len(anchors)),
+                extra.append(dict(s=sg, psi=pg % (2 * math.pi), t=tg, support=6.0, nlab=max(2, len(seed_anchors)),
                                   H=similarity(sg, pg, tg), geo=True))
             hyps = extra + hyps
             log.append(f"pose hypotheses from the written coordinates at the stated 1:{ir.scale_hint:.0f}")
@@ -621,10 +657,11 @@ def georeference(R, ir, log=None, hints=None, progress=None):
                 best = cand
         if best is not None and best["inl"] > 0.55 and best["lc"] >= 0.7 and best["hyp"]["nlab"] >= 3:
             break
-    if best is None and anchors and ir.unit_m and len(ir.base_pts) >= 20:
+    if best is None and seed_anchors and ir.unit_m and len(ir.base_pts) >= 20:
+        anchors_fb, what = seed_anchors, ("coordinates" if anchors else "street address")
         # Last resort: the sheet states where it is in latitude and longitude. Put it there, north up, at its stated
         # scale (or a typical 1"=50'); nothing confirms the turn or the scale, so it is reported as unconfirmed.
-        A = np.array([a for a, _ in anchors], float); B = np.array([b for _, b in anchors], float)
+        A = np.array([a for a, _ in anchors_fb], float); B = np.array([b for _, b in anchors_fb], float)
         sg = float((ir.scale_hint or 600) * ir.unit_m)
         Hf = similarity(sg, 0.0, B.mean(0) - sg * A.mean(0))
         log.append("no pose could be confirmed from street names or roads: placed at the coordinates written on the "
