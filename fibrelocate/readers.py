@@ -146,7 +146,7 @@ NON_PLAN_TITLE = re.compile(r"\b(GENERAL NOTES|TYPICAL .*DETAILS?|DETAILS?\s*$|D
                             r"SPECIFICATIONS|EROSION CONTROL|PLACEMENT GUIDELINES)\b", re.I)
 LAT_RE = re.compile(r"\bLAT(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,2}\.\d{4,})", re.I)
 LON_RE = re.compile(r"\bLONG?(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,3}\.\d{4,})", re.I)
-PAIR_RE = re.compile(r"(?<![\d.])(-?\d{1,2}\.\d{4,})\s*[,/ ]\s*(-?\d{1,3}\.\d{4,})(?![\d.])")
+PAIR_RE = re.compile(r"(?<![\d.])(-?\d{1,2}\.\d{4,})\s*\u00b0?\s*[,/ ]\s*(-?\d{1,3}\.\d{4,})(?![\d.])")
 
 
 def geo_points(texts):
@@ -781,6 +781,48 @@ SYMBOL_FONT = re.compile(r"^(?:[A-Z]{6}\+)?ESRI(?!North)", re.I)
 
 
 
+def scale_bar(page):
+    """The drawn scale bar of a sheet that states no scale in words: a row of numbers starting at 0 ("0  20.7  41.5
+    Feet") whose spacing on the paper is in proportion to their values. Returns the scale ratio (1:n) or None.
+    Rows that are not in proportion (the axes of a profile view) are not scale bars."""
+    import pymupdf as fitz
+    R = page.rotation_matrix if page.rotation else fitz.Matrix(1, 1)
+    nums, words = [], []
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            for sp in l["spans"]:
+                t = sp["text"].strip()
+                r = fitz.Rect(sp["bbox"]) * R
+                if re.fullmatch(r"\d{1,4}(?:\.\d+)?", t):
+                    nums.append((float(t), (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2, sp["size"]))
+                elif t:
+                    words.append((t.upper(), (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2))
+    best = None
+    for v0, x0, y0, sz in nums:
+        if v0 != 0:
+            continue
+        row = sorted([(v, x) for v, x, y, s2 in nums if v > 0 and abs(y - y0) < 0.6 * sz and 0 < x - x0 < 600
+                      and abs(s2 - sz) < 0.3 * sz], key=lambda q: q[1])
+        if not row or any(b_[0] <= a_[0] for a_, b_ in zip(row, row[1:])):
+            continue
+        per = [v / (x - x0) for v, x in row]                 # units per point of paper
+        if len(row) >= 2 and max(per) / min(per) > 1.04:
+            continue
+        near = [w for w, x, y in words if abs(y - y0) < 4 * sz and x0 - 350 < x < row[-1][1] + 120]
+        unit = None
+        if any(re.fullmatch(r"(FEET|FOOT|FT\.?|')", w) or re.search(r"\bFEET\b", w) for w in near):
+            unit = 12.0 * 72.0                               # feet per point -> ratio
+        elif any(re.fullmatch(r"(METRES|METERS|M)", w) for w in near):
+            unit = 72.0 / 0.0254
+        said = any("SCALE" in w for w in near)
+        if unit is None or (len(row) < 2 and not said) or not (said or len(row) >= 2):
+            continue
+        ratio = float(np.median(per)) * unit
+        if 60 <= ratio <= 30000 and (best is None or len(row) > best[0]):
+            best = (len(row), ratio)
+    return None if best is None else best[1]
+
+
 KIT_WORDS = [
     (re.compile(r"\b(HAND\s*HOLE|HH|VAULT|MAN\s*HOLE|PULL\s*BOX)\b", re.I), "CH"),
     (re.compile(r"\b(CABINET|OLT|HUB|SHELTER)\b", re.I), "CAB"),
@@ -1276,6 +1318,14 @@ def read_pdf(path, dpi=200, page_no=0):
         marker = None
     ir = _raster_common(img, texts, px_mm, "pdf", A, "sheet_mm", True, timings, img_vec=img_vec,
                         legend_fallback=(lambda: set_legend(path)) if len(doc) > 1 else None, marker=marker)
+    try:
+        if not ir.scale_hint and not ir.is_schematic and not ir.non_plan:
+            sb = scale_bar(page)
+            if sb:
+                ir.scale_hint = int(round(sb))
+                ir.notes.append(f"Scale taken from the drawn scale bar: 1:{ir.scale_hint}.")
+    except Exception:
+        pass
     try:
         ln = [m for m in leader_notes(page, f)
               if not any(o["type"] == m["type"] and np.hypot(m["x"] - o["x"], m["y"] - o["y"]) < 5 * px_mm

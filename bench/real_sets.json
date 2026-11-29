@@ -1,180 +1,186 @@
 {
-  "_about": "Public permit drawings used as the real-drawing scoreboard. Files are not in the repository; point FL_REAL at the folder that holds them. plan_pages were classed by eye (covers, notes, legends, details and spec sheets are left out). truth, where present, is a sheet centre that was checked (see source) with the tolerance to score against.",
-  "sets": [
-    {
-      "name": "madison",
-      "file": "madison.pdf",
-      "state": "wi",
-      "plan_pages": [
-        6,
-        7,
-        8,
-        9,
-        10,
-        11
-      ],
-      "kind": "survey-based plan set"
-    },
-    {
-      "name": "denver_verizon",
-      "file": "denver_verizon.pdf",
-      "state": "co",
-      "plan_pages": [
-        8,
-        9,
-        10
-      ],
-      "kind": "plan on aerial photo, coordinates printed"
-    },
-    {
-      "name": "denver_ripple",
-      "file": "denver_hyper.pdf",
-      "state": "co",
-      "plan_pages": [
-        11
-      ],
-      "kind": "site plan"
-    },
-    {
-      "name": "pa_rail_crossing",
-      "file": "pa_gigapower.pdf",
-      "state": "pa",
-      "plan_pages": [
-        4
-      ],
-      "kind": "crossing sketch, coordinates printed"
-    },
-    {
-      "name": "talkeetna",
-      "file": "talkeetna.pdf",
-      "state": "ak",
-      "plan_pages": [
-        3,
-        4,
-        5,
-        6,
-        7,
-        8
-      ],
-      "kind": "strip set, roads as grey fills"
-    },
-    {
-      "name": "fort_bend",
-      "file": "fortbend1.pdf",
-      "state": "tx",
-      "plan_pages": [
-        16,
-        17
-      ],
-      "kind": "sketch plan"
-    },
-    {
-      "name": "seattle_sample",
-      "file": "seattle_sample.pdf",
-      "state": "wa",
-      "plan_pages": [
-        1,
-        5
-      ],
-      "kind": "redacted sample sketch"
-    },
-    {
-      "name": "portage",
-      "file": "portage.pdf",
-      "state": "ak",
-      "plan_pages": [
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15
-      ],
-      "kind": "aerial photo strips along a railway, no street names"
-    },
-    {
-      "name": "anoka",
-      "file": "anoka.pdf",
-      "state": "mn",
-      "plan_pages": [
-        6,
-        7
-      ],
-      "kind": "GIS map sheets"
-    }
-  ],
-  "truth": {
-    "madison:6": {
-      "lat": 43.099595,
-      "lon": -89.263444,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "madison:7": {
-      "lat": 43.099915,
-      "lon": -89.260618,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "madison:8": {
-      "lat": 43.09919,
-      "lon": -89.258523,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "madison:9": {
-      "lat": 43.097557,
-      "lon": -89.25845,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "madison:10": {
-      "lat": 43.097726,
-      "lon": -89.255658,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "madison:11": {
-      "lat": 43.097763,
-      "lon": -89.253502,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "denver_verizon:8": {
-      "lat": 39.796746,
-      "lon": -104.73734,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "denver_verizon:9": {
-      "lat": 39.79671,
-      "lon": -104.73479,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "denver_verizon:10": {
-      "lat": 39.798034,
-      "lon": -104.733822,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "denver_ripple:11": {
-      "lat": 39.777759,
-      "lon": -104.768498,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    },
-    "anoka:7": {
-      "lat": 45.168646,
-      "lon": -93.23826,
-      "tol_m": 30,
-      "source": "checked by eye against the street map"
-    }
+ "_about": "Public permit drawings used as the real-drawing scoreboard. Files are not in the repository; point FL_REAL at the folder that holds them. plan_pages were classed by eye (covers, notes, legends, details and spec sheets are left out). truth, where present, is a sheet centre that was checked (see source) with the tolerance to score against.",
+ "sets": [
+  {
+   "name": "madison",
+   "file": "madison.pdf",
+   "state": "wi",
+   "plan_pages": [
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ],
+   "kind": "survey-based plan set"
+  },
+  {
+   "name": "denver_verizon",
+   "file": "denver_verizon.pdf",
+   "state": "co",
+   "plan_pages": [
+    8,
+    9,
+    10
+   ],
+   "kind": "plan on aerial photo, coordinates printed"
+  },
+  {
+   "name": "denver_ripple",
+   "file": "denver_hyper.pdf",
+   "state": "co",
+   "plan_pages": [
+    11
+   ],
+   "kind": "site plan"
+  },
+  {
+   "name": "pa_rail_crossing",
+   "file": "pa_gigapower.pdf",
+   "state": "pa",
+   "plan_pages": [
+    4
+   ],
+   "kind": "crossing sketch, coordinates printed"
+  },
+  {
+   "name": "talkeetna",
+   "file": "talkeetna.pdf",
+   "state": "ak",
+   "plan_pages": [
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+   ],
+   "kind": "strip set, roads as grey fills"
+  },
+  {
+   "name": "fort_bend",
+   "file": "fortbend1.pdf",
+   "state": "tx",
+   "plan_pages": [
+    16,
+    17
+   ],
+   "kind": "sketch plan"
+  },
+  {
+   "name": "seattle_sample",
+   "file": "seattle_sample.pdf",
+   "state": "wa",
+   "plan_pages": [
+    1,
+    5
+   ],
+   "kind": "redacted sample sketch"
+  },
+  {
+   "name": "portage",
+   "file": "portage.pdf",
+   "state": "ak",
+   "plan_pages": [
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "kind": "aerial photo strips along a railway, no street names"
+  },
+  {
+   "name": "anoka",
+   "file": "anoka.pdf",
+   "state": "mn",
+   "plan_pages": [
+    6,
+    7
+   ],
+   "kind": "GIS map sheets"
   }
+ ],
+ "truth": {
+  "madison:6": {
+   "lat": 43.099595,
+   "lon": -89.263444,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "madison:7": {
+   "lat": 43.099915,
+   "lon": -89.260618,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "madison:8": {
+   "lat": 43.09919,
+   "lon": -89.258523,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "madison:9": {
+   "lat": 43.097557,
+   "lon": -89.25845,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "madison:10": {
+   "lat": 43.097726,
+   "lon": -89.255658,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "madison:11": {
+   "lat": 43.097763,
+   "lon": -89.253502,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "denver_verizon:8": {
+   "lat": 39.796746,
+   "lon": -104.73734,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "denver_verizon:9": {
+   "lat": 39.79671,
+   "lon": -104.73479,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "denver_verizon:10": {
+   "lat": 39.798034,
+   "lon": -104.733822,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "denver_ripple:11": {
+   "lat": 39.777759,
+   "lon": -104.768498,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "anoka:7": {
+   "lat": 45.168646,
+   "lon": -93.23826,
+   "tol_m": 30,
+   "source": "checked by eye against the street map"
+  },
+  "pa_rail_crossing:4": {
+   "lat": 41.52568,
+   "lon": -75.54533,
+   "tol_m": 30,
+   "source": "checked by eye against the street map; the drawing's own 61 ft + 56 ft dimension agrees with the scale"
+  }
+ }
 }
