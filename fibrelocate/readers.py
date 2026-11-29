@@ -144,7 +144,8 @@ def _title_info(panel_texts):
 NON_PLAN_TITLE = re.compile(r"\b(GENERAL NOTES|TYPICAL .*DETAILS?|DETAILS?\s*$|DETAILS?:|SYMBOLOGY|^\s*PROFILES?\s*$|"
                             r"LEGENDS?\s*$|TRAFFIC CONTROL|LANE CLOSURE|COVER SHEET|SHEET INDEX|BILL OF MATERIALS|"
                             r"SPECIFICATIONS|EROSION CONTROL|PLACEMENT GUIDELINES|^\s*TERMINAL SHEET\s*$|"
-                            r"CABLE (AND|&) TAIL|SPLICE (SHEET|DIAGRAM|DETAIL)|SPLITTER (SHEET|TABLE|ASSIGNMENT))\b", re.I)
+                            r"CABLE (AND|&) TAIL|SPLICE (SHEET|DIAGRAM|DETAIL)|SPLITTER (SHEET|TABLE|ASSIGNMENT)|^\s*COMMENT REPORT\s*$|"
+                            r"REVIEW COMMENTS)\b", re.I)
 LAT_RE = re.compile(r"\bLAT(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,2}\.\d{4,})", re.I)
 LON_RE = re.compile(r"\bLONG?(?:ITUDE)?\.?\s*[:=]?\s*(-?\d{1,3}\.\d{4,})", re.I)
 PAIR_RE = re.compile(r"(?<![\d.])(-?\d{1,2}\.\d{4,})\s*\u00b0?\s*[,/ ]\s*(-?\d{1,3}\.\d{4,})(?![\d.])")
@@ -1482,6 +1483,23 @@ def read_pdf(path, dpi=200, page_no=0):
             if sb:
                 ir.scale_hint = int(round(sb))
                 ir.notes.append(f"Scale taken from the drawn scale bar: 1:{ir.scale_hint}.")
+    except Exception:
+        pass
+    try:
+        # the title block's own "SHEET TITLE" field: the lettering under it names the sheet
+        if not ir.non_plan:
+            sp_ = _view_spans(page)
+            for lab in [q for q in sp_ if re.fullmatch(r"\s*SHEET\s+TITLE\s*:?\s*", q[0], re.I)]:
+                cands = [q for q in sp_ if q is not lab and lab[4] - 1 < q[2] < lab[4] + 45 and abs(q[1] - lab[1]) < 160
+                         and q[5] >= 1.5 * lab[5] and sum(c.isalpha() for c in q[0]) >= 4]
+                if not cands:
+                    continue
+                top = min(q[2] for q in cands)
+                title = " ".join(q[0] for q in sorted([q for q in cands if q[2] < top + 2.6 * max(c[5] for c in cands)],
+                                                      key=lambda q: (round(q[2]), q[1])))
+                if NON_PLAN_TITLE.search(title.replace("\xa0", " ")):
+                    ir.non_plan = title.strip()
+                    break
     except Exception:
         pass
     try:
