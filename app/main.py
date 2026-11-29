@@ -41,7 +41,7 @@ from fibrelocate import __version__  # noqa: E402
 from fibrelocate import export as EX  # noqa: E402
 from fibrelocate.geom import apply  # noqa: E402
 from fibrelocate.pipeline import (run_sheet, solve_manual, assemble, to_geojson, sheets, region_info,  # noqa: E402
-                                  result_from_pose, demote, shift_result, describe_accuracy, refit_kerbs,
+                                  result_from_pose, demote, shift_result, describe_accuracy, refit_kerbs, set_pose_hint,
                                   kerb_enabled, kerb_record_current)
 from fibrelocate import chain  # noqa: E402
 from fibrelocate.regions import PROFILES, TYPE_NAMES, US_STATES  # noqa: E402
@@ -651,6 +651,24 @@ def process_set(sid):
             for s, st, res in zip(run, states, results):
                 s["state"], s["res"] = st, res
                 st["set_aside"] = st["status"] == "uncertain" and any("Placed away from the sheets" in n for n in res.get("notes", []))
+        # Sheets placed by their street names alone agree on one scale and turn (a design is plotted alike): a sheet
+        # with too few names to stand alone is tried again with them.
+        hint = set_pose_hint([s.get("res") for s in sheets_])
+        if hint:
+            for s in sheets_:
+                r0 = s.get("res") or {}
+                if r0.get("status") == "located" or s["meta"].get("user_fixed") or r0.get("drawing_type") != "map-based":
+                    continue
+                update_set(sid, step=f"Sheet {s['ir'].page + 1} tried again at the scale the other sheets agree on")
+                s["ir"].pose_hint = hint
+                try:
+                    r2 = run_sheet(s["ir"], R, s["meta"].get("hints") or None, kerb=False)
+                except Exception:
+                    traceback.print_exc()
+                    continue
+                if r2.get("status") == "located" and r2.get("names_only"):
+                    s["res"], s["state"] = r2, None
+                    log.append(f"sheet {s['ir'].page + 1}: placed at the set's scale 1:{hint[0]:.0f} from its street names")
         update_set(sid, step="Saving the sheets that changed")
         for s in sheets_:
             jid, ir, st, res = s["jid"], s["ir"], s["state"], s["res"]
@@ -742,6 +760,9 @@ def process_set(sid):
             + (f"; {low} from an adjoining sheet only (lower confidence)" if low else "")
             + (f"; {aside} set aside as out of sequence" if aside else "") + ".") if not err else \
         "The whole-set check did not finish; each sheet is shown as placed on its own."
+    n_shared = sum(1 for ln in log if "placed at the set's scale" in ln)
+    if n_shared and not err:
+        note += f" {n_shared} sheet(s) with too few street names were placed at the scale the other sheets agree on."
     if n_approx:
         note += f" {n_approx} sheet(s) not placed have an approximate position from the key map on the cover."
     for j in jids:

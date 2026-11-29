@@ -388,6 +388,26 @@ def _up(v, nd=2):
     return math.ceil(float(v) * q - 1e-9) / q
 
 
+def set_pose_hint(results):
+    """The scale and turn that a set's sheets agree on, where two or more were placed by their street names alone:
+    (scale ratio, turn in radians) or None. Sheets of one design are plotted alike, so a sheet with too few street
+    names to stand alone can be placed with them. The overview (a much smaller scale) is left out."""
+    got = [(r["implied_scale"], math.radians(r["rotation_deg"])) for r in results
+           if r and r.get("status") == "located" and r.get("names_only") and r.get("implied_scale")]
+    if len(got) < 2:
+        return None
+    sc = np.array([g[0] for g in got], float)
+    med = float(np.median(sc))
+    keep = [g for g in got if abs(g[0] / med - 1) < 0.03]
+    if len(keep) < 2:
+        return None
+    ang = np.array([g[1] for g in keep])
+    a0 = math.atan2(float(np.mean(np.sin(ang))), float(np.mean(np.cos(ang))))
+    if max(abs(math.atan2(math.sin(a - a0), math.cos(a - a0))) for a in ang) > math.radians(2.5):
+        return None
+    return float(np.median([g[0] for g in keep])), a0
+
+
 def describe_accuracy(result, low_conf=False):
     """How a sheet was placed and how far to trust it, in plain words, for the app and the exports:
     dict(method ('kerb' / 'street' / 'labels' / None), method_text, accuracy_text, detail, source, licence_note)."""
@@ -432,6 +452,12 @@ def describe_accuracy(result, low_conf=False):
             why = "No surveyed kerb lines are published for this area." if k else None
         out["detail"] = why
         out["accuracy_text"] = "Expected accuracy: a few metres."
+        if result.get("names_only") and st == "located":
+            # no roads on the drawing to fit to the map: the position rests on where the street names are lettered
+            out.update(method="names", method_text="Placed from its street names alone",
+                       accuracy_text="Expected accuracy: probably within about 10 m, not measured. The drawing shows "
+                                     "no roads to fit to the map, so its position comes only from where its street "
+                                     "names are written. Check it against the map before relying on positions.")
         if st != "located":
             out["accuracy_text"] = "Position not confirmed: the street names did not check out. Check it against the map."
         elif low_conf:

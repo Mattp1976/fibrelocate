@@ -731,7 +731,19 @@ def georeference(R, ir, log=None, hints=None, progress=None):
             nf = names_fit(R, obs, best["area"], ir.unit_m)
         except Exception:
             nf = None
-        if nf and nf["on"] >= max(5, int(math.ceil(0.75 * nf["n"]))) and nf["streets"] >= 4 and names_cross(R, obs, nf["H"]):
+        hint = getattr(ir, "pose_hint", None)          # (scale ratio, turn) that the set's other sheets agree on
+        if not (nf and nf["on"] >= max(5, int(math.ceil(0.75 * nf["n"]))) and nf["streets"] >= 4) and hint:
+            try:
+                nf = names_fit(R, obs, best["area"], ir.unit_m, fixed=hint)
+            except Exception:
+                nf = None
+            if nf and not (nf["on"] >= 3 and nf["on"] >= int(math.ceil(0.75 * nf["n"])) and nf["streets"] >= 2):
+                nf = None
+            if nf:
+                nf["borrowed"] = True
+                log.append(f"scale 1:{hint[0]:.0f} and turn taken from the other sheets of this set")
+        if nf and (nf.get("borrowed") or (nf["on"] >= max(5, int(math.ceil(0.75 * nf["n"]))) and nf["streets"] >= 4)) \
+                and names_cross(R, obs, nf["H"]):
             lc_n = label_consistency(R, obs, nf["H"])
             if lc_n >= best["lc"]:
                 best.update(H=nf["H"], lc=lc_n)
@@ -770,7 +782,7 @@ def georeference(R, ir, log=None, hints=None, progress=None):
     if len(obs) >= 2 and ac < 0.5:
         status = "uncertain"
         log.append(f"direction check: only {ac:.0%} of the street labels run along their street")
-    if cov < 0.25 and best["hyp"]["nlab"] <= 3:
+    if cov < 0.25 and best["hyp"]["nlab"] <= 3 and not names_only:
         status = "uncertain"                           # two or three names and almost none of the map's roads drawn: a
         log.append("coverage check: too few of the map's roads appear on the sheet for so few street names")  # vicinity sketch
     sc_ok = stated_scale_ok(ir, best["H"])
@@ -812,15 +824,19 @@ GENERIC_WORDS = {"CONCRETE", "ASPHALT", "GRAVEL", "DIRT", "GRASS", "SIDEWALK", "
                  "PARKING", "BUILDING", "RESIDENCE", "TRAIL", "PATH", "TRACK", "TRACKS", "FIELD", "POND", "LAKE"}
 
 
-def names_fit(R, obs, centre, unit_m, radius=900.0, tol=10.0):
+def names_fit(R, obs, centre, unit_m, radius=900.0, tol=10.0, fixed=None):
     """Place a sheet from its street names alone: the turn, scale and position at which the most street labels lie
     on the street they name and run along it. For drawings whose base map shows plots or nothing at all rather than
     roads (many GIS exports), where there is no linework to lock to the road map.
 
     Returns dict(H, on, streets, med) or None. on: labels within `tol` metres of their street and parallel to it;
-    streets: how many different streets those are."""
+    streets: how many different streets those are.
+
+    fixed=(scale ratio, turn in radians): the scale and turn are known (the other sheets of the set agree on them),
+    so only the position is sought, and three labels on two streets are enough to try."""
     lab = [o for o in obs if not o.get("address")]
-    if len(lab) < 5 or not unit_m:
+    need_l, need_s = (3, 2) if fixed else (5, 4)
+    if len(lab) < need_l or not unit_m:
         return None
     roads = R.roads_in((centre[0] - radius, centre[1] - radius, centre[0] + radius, centre[1] + radius), margin=50)
     if not len(roads):
@@ -835,7 +851,7 @@ def names_fit(R, obs, centre, unit_m, radius=900.0, tol=10.0):
             continue
         A.append([o["text"].cx, o["text"].cy]); ang.append(o["text"].angle)
         trees.append((cKDTree(pts), pts)); dirs_.append(np.arctan2(dd[:, 1], dd[:, 0])); keys.append(o["matches"][0][0])
-    if len(A) < 5 or len(set(keys)) < 4:
+    if len(A) < need_l or len(set(keys)) < need_s:
         return None
     A = np.asarray(A, float); ang = np.asarray(ang, float)
     c0 = A.mean(0)
@@ -856,10 +872,11 @@ def names_fit(R, obs, centre, unit_m, radius=900.0, tol=10.0):
     BIN = 12.0
     allp = [pts for _, pts in trees]
     cands = []
-    for ks in range(36):
-        s0 = 450.0 * 1.07 ** ks * unit_m
-        for kpsi in range(120):
-            psi = kpsi * math.pi / 60
+    grid = [(450.0 * 1.07 ** ks * unit_m, kpsi * math.pi / 60) for ks in range(36) for kpsi in range(120)] if not fixed \
+        else [(fixed[0] * unit_m, fixed[1] + math.radians(dq)) for dq in (-1.5, 0.0, 1.5)]
+    min_votes = 3 if fixed else 4
+    for s0, psi in grid:
+        if True:
             cs, sn_ = math.cos(psi), math.sin(psi)
             votes = {}
             for i in range(len(A)):
@@ -876,7 +893,7 @@ def names_fit(R, obs, centre, unit_m, radius=900.0, tol=10.0):
             if not votes:
                 continue
             c, v = max(votes.items(), key=lambda kv: len(kv[1]))
-            if len(v) >= 4:
+            if len(v) >= min_votes:
                 cands.append((len(v), s0, psi, (c[0] + 0.5) * BIN, (c[1] + 0.5) * BIN))
     cands.sort(reverse=True)
     best = None
@@ -885,9 +902,9 @@ def names_fit(R, obs, centre, unit_m, radius=900.0, tol=10.0):
         for it in range(10):
             d, par, N = score(H)
             w = (d < (40 if it < 4 else 20)) & par
-            if w.sum() < 4:
+            if w.sum() < min_votes:
                 break
-            Hn = fit_similarity(A[w], N[w])
+            Hn = fit_similarity(A[w], N[w], scale=(s0 if fixed else None))
             Hn = Hn[0] if isinstance(Hn, tuple) else Hn
             sn = decompose_similarity(Hn)[0]
             if not (0.6 * s0 < sn < 1.6 * s0):

@@ -823,6 +823,115 @@ def scale_bar(page):
     return None if best is None else best[1]
 
 
+_LETTERED = {}
+MARK_KIT = [
+    (re.compile(r"\b(HAND\s*HOLE|H/H|HH|MAN\s*HOLE|VAULT|PULL\s*BOX)\b", re.I), "CH"),
+    (re.compile(r"\b(FLOWER\s*POT|PEDESTAL|TERMINAL)\b", re.I), "DP"),
+    (re.compile(r"\b(CABINET|FDH|CFDH|OLT)\b", re.I), "CAB"),
+    (re.compile(r"\bSPLICE\b", re.I), "SC"),
+    (re.compile(r"\bPOLE\b", re.I), "POLE"),
+]
+
+
+def _view_spans(page):
+    """Text spans of a page in the sheet as viewed: (text, x0, y0, x1, y1, size, colour)."""
+    import pymupdf as fitz
+    R = page.rotation_matrix if page.rotation else fitz.Matrix(1, 1)
+    out = []
+    for b in page.get_text("dict")["blocks"]:
+        for l in b.get("lines", []):
+            for sp in l["spans"]:
+                t = sp["text"].replace("\xa0", " ").strip()
+                if t:
+                    r = fitz.Rect(sp["bbox"]) * R
+                    out.append((t, r.x0, r.y0, r.x1, r.y1, float(sp["size"]), int(sp["color"])))
+    return out
+
+
+def lettered_legend(path, max_pages=6):
+    """Kit that a drawing set marks with letters ("HH", "FP", "P", "MH"), learned from its legend: a legend row whose
+    symbol is a short lettered mark and whose label names a kind of kit. Returns {(mark, colour): dict(type, label,
+    status)}; empty when the set has no such legend."""
+    if path in _LETTERED:
+        return _LETTERED[path]
+    import pymupdf as fitz
+    out = {}
+    try:
+        doc = fitz.open(path)
+        for pno in range(min(max_pages, len(doc))):
+            sp = _view_spans(doc[pno])
+            if not any(re.fullmatch(r"LEGENDS?|SYMBOL(OGY)?\s*LEGEND|SYMBOLS", t, re.I) for t, *_ in sp):
+                continue
+            # the page may be lettered sideways: rows then run down the page, so try both ways
+            for horiz in (True, False):
+                marks = [q for q in sp if re.fullmatch(r"[A-Z]{1,4}", q[0])]
+                for t, x0, y0, x1, y1, sz, col in marks:
+                    c_row = (y0 + y1) / 2 if horiz else (x0 + x1) / 2
+                    end = x1 if horiz else y1
+                    best = None
+                    for u, a0, b0, a1, b1, sz2, _ in sp:
+                        if u == t or len(u) < 4:
+                            continue
+                        r2 = (b0 + b1) / 2 if horiz else (a0 + a1) / 2
+                        start = a0 if horiz else b0
+                        gap = start - end
+                        if abs(r2 - c_row) < 0.7 * max(sz, sz2) and 0 < gap < 12 * sz2 and sz >= 1.2 * sz2 \
+                                and (best is None or gap < best[0]):
+                            best = (gap, u)
+                    if best is None:
+                        continue
+                    label = best[1]
+                    if re.match(r"\s*TO\b", label, re.I):
+                        continue
+                    # a mark set on a line names the line, and other utilities' plant is not this design's kit
+                    if re.search(r"\b(CONDUIT|BORING|BORE|AERIAL|CABLE|DUCT|STRAND|WATER|SEWER|STORM|GAS|ELECTRIC|POWER|"
+                                 r"TELEPHONE|SANITARY|IRRIGATION|TRAFFIC)\b", label, re.I):
+                        continue
+                    typ = next((ty for rx, ty in MARK_KIT if rx.search(label)), None)
+                    if typ is None:
+                        continue
+                    # the letters stand for the label: they start one of its words and follow in order ("HH" in
+                    # "EX. HANDHOLE", "FP" in "FLOWERPOT"); a column of abbreviations beside unrelated words does not
+                    L = re.sub(r"[^A-Z ]", " ", label.upper())
+                    def _stands(mk, L=L):
+                        for m0 in re.finditer(r"\b" + mk[0], L):
+                            i, ok = m0.start() + 1, True
+                            for ch in mk[1:]:
+                                i = L.find(ch, i)
+                                if i < 0:
+                                    ok = False
+                                    break
+                                i += 1
+                            if ok:
+                                return True
+                        return False
+                    if not _stands(t):
+                        continue
+                    out.setdefault((t, col), dict(type=typ, label=label,
+                                                  status="existing" if re.search(r"\bEX(IST(ING)?)?\b\.?", label, re.I) else "new"))
+            if len(out) >= 2:
+                break
+            out = {}                                   # one stray pairing is not a legend
+    except Exception:
+        out = {}
+    _LETTERED[path] = out
+    return out
+
+
+def lettered_marks(page, f, legend):
+    """One symbol for each lettered mark on the sheet that the set's legend explains (same letters, same colour)."""
+    if not legend:
+        return []
+    want = {k[0] for k in legend}
+    out = []
+    for t, x0, y0, x1, y1, sz, col in _view_spans(page):
+        if t in want and (t, col) in legend:
+            g = legend[(t, col)]
+            out.append(dict(type=g["type"], x=float((x0 + x1) / 2 * f), y=float(-(y0 + y1) / 2 * f), score=0.9,
+                            size=max(2.0 * sz * f, 12.0), status=g["status"], legend_label=g["label"], source="lettered mark"))
+    return out
+
+
 KIT_WORDS = [
     (re.compile(r"\b(HAND\s*HOLE|HH|VAULT|MAN\s*HOLE|PULL\s*BOX)\b", re.I), "CH"),
     (re.compile(r"\b(CABINET|OLT|HUB|SHELTER)\b", re.I), "CAB"),
@@ -1327,6 +1436,23 @@ def read_pdf(path, dpi=200, page_no=0):
             if sb:
                 ir.scale_hint = int(round(sb))
                 ir.notes.append(f"Scale taken from the drawn scale bar: 1:{ir.scale_hint}.")
+    except Exception:
+        pass
+    try:
+        lg = lettered_legend(path)
+        if lg and not ir.non_plan:
+            lm = [m for m in lettered_marks(page, f, lg)
+                  if not any(o["type"] == m["type"] and np.hypot(m["x"] - o["x"], m["y"] - o["y"]) < 2.5 * px_mm for o in ir.symbols)]
+            fw = ir.frame_w
+            if fw is not None and len(fw):
+                lm = [m for m in lm if fw[:, 0].min() <= m["x"] <= fw[:, 0].max() and fw[:, 1].min() <= m["y"] <= fw[:, 1].max()]
+            if lm:
+                ir.symbols = list(ir.symbols) + lm
+                kinds = {}
+                for m in lm:
+                    kinds[m["legend_label"]] = kinds.get(m["legend_label"], 0) + 1
+                ir.notes.append("Kit read from lettered marks explained in the set's legend: " +
+                                ", ".join(f"{n} x {k}" for k, n in sorted(kinds.items())))
     except Exception:
         pass
     try:
