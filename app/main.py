@@ -557,6 +557,50 @@ def _load_set_sheet(jid):
                 own_status=own.get("status"), own_H=own.get("H_w_to_world"))
 
 
+def approx_from_key_map(sid, jids, R, log):
+    """Give each sheet of a set that is still not located a rough position from the cover's key map, where the set
+    has one and it can be found in public aerial imagery. The sheet stays "not located": this is a circle on the
+    map to start from, not a placement. Returns how many sheets got one."""
+    metas = {j: read_json(os.path.join(JOBS, j, "meta.json"), {}) for j in jids if os.path.isdir(os.path.join(JOBS, j))}
+    for j, m in metas.items():                       # a sheet placed since the last pass no longer needs one
+        if m.get("approx") and m.get("status") == "located":
+            update_meta(j, approx=None)
+    need = {m.get("page"): j for j, m in metas.items()
+            if m.get("status") in ("failed", "uncertain") and not m.get("user_fixed")}
+    if len(need) < 1 or R is None or not str(getattr(R, "crs", "")).upper().startswith("EPSG"):
+        return 0
+    j0 = next(iter(metas))
+    path = os.path.join(JOBS, j0, metas[j0].get("stored") or "")
+    if not path.lower().endswith(".pdf") or not os.path.exists(path):
+        return 0
+    if os.environ.get("FL_KEYMAP", "1") == "0":
+        return 0
+    update_set(sid, step="Looking for the cover's key map in aerial imagery")
+    from fibrelocate import keymap
+    got = keymap.approx_set(R, path, log)
+    n = 0
+    for pg, j in need.items():
+        a = got.get(pg)
+        if not a:
+            if metas[j].get("approx"):
+                update_meta(j, approx=None)
+            continue
+        lon, lat = R.to_wgs84.transform(a["x"], a["y"])
+        r = int(a["radius_m"])
+        approx = dict(lat=round(float(lat), 6), lon=round(float(lon), 6), radius_m=r, label=a["label"], how="key_map",
+                      text=f"Approximate position only: within about {r} m of the point shown. It comes from the key "
+                           f"map on the cover (sheet {a['label']}), found in public aerial imagery. The sheet itself "
+                           "could not be placed, so nothing on it has a position yet.")
+        update_meta(j, approx=approx)
+        rp = os.path.join(JOBS, j, "result.json")
+        res = read_json(rp)
+        if res is not None:
+            res["approx"] = approx
+            write_json(rp, res)
+        n += 1
+    return n
+
+
 def process_set(sid):
     """Run chain.solve_set over the sheets of one file and store what changed. Returns "wait" if sheets are still
     queued. Sheets fixed by hand are used as they stand and never altered."""
@@ -687,16 +731,23 @@ def process_set(sid):
     except Exception as ex:
         traceback.print_exc()
         err = f"{type(ex).__name__}: {ex}"
+    n_approx = 0
+    try:                                             # sheets still not placed: a rough position from the cover's key map
+        n_approx = approx_from_key_map(sid, jids, R, log)
+    except Exception:
+        traceback.print_exc()
     n = len(jids)
     note = "No match lines join these sheets, so each one is placed on its own." if no_ml and not err else \
         (f"Whole-set check: {after} of {n} sheets placed ({before} placed on their own before it)"
             + (f"; {low} from an adjoining sheet only (lower confidence)" if low else "")
             + (f"; {aside} set aside as out of sequence" if aside else "") + ".") if not err else \
         "The whole-set check did not finish; each sheet is shown as placed on its own."
+    if n_approx:
+        note += f" {n_approx} sheet(s) not placed have an approximate position from the key map on the cover."
     for j in jids:
         if os.path.isdir(os.path.join(JOBS, j)):
             update_meta(j, set_busy=None, set_note=note)
-    update_set(sid, status="error" if err else "done", error=err, step="done", finished=time.time(), log=log,
+    update_set(sid, approximate=n_approx, status="error" if err else "done", error=err, step="done", finished=time.time(), log=log,
                placed_before=before, placed_after=after, low_confidence=low, set_aside=aside, changed=changed,
                seconds=round(time.time() - t0, 1), note=note)
     return "done"

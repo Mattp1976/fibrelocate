@@ -182,3 +182,35 @@ def place_set(R, path, read_page, need, log=None):
         out[pno] = dict(H_w=H @ flip, label=t, distinct=bool(info.get("distinct")), info=info,
                         key_map_xy=pos[t], spacing_m=gap)
     return out
+
+
+def approx_set(R, path, log=None):
+    """Rough positions for the sheets of a set, from the cover's key map alone: {page index: dict(x, y, label,
+    radius_m)}. Empty when there is no key map, no place name to start from, or the key map is not found clearly.
+
+    The position is where the sheet's number is printed on the key map, so it is good to a few hundred metres and
+    says nothing of the sheet's turn or scale: enough to say which stretch of road or railway a sheet is on."""
+    from . import gazetteer
+    import pymupdf
+    log = log if log is not None else []
+    km = find(path)
+    if km is None:
+        return {}
+    pages = pages_of(path, set(km["labels"]))
+    if not pages:
+        return {}
+    doc = pymupdf.open(path)
+    txt = doc[km["page"]].get_text() + doc[min(pages.values())].get_text()
+    seeds = []
+    for n, c in gazetteer.places_in_text(R, txt):
+        seeds += [(x, y) for x, y, _ in gazetteer.lookup(R, n, c, log=lambda m: log.append(str(m)))]
+    if not seeds:
+        log.append("key map: the set's place name could not be found, so there is nowhere to start the search")
+        return {}
+    fit = locate(R, km, seeds, log=log)
+    if not fit or not fit["ok"]:
+        return {}
+    pos, gap = sheet_positions(km, fit)
+    # a label is set beside its sheet's outline, not at its middle: allow the sheet spacing, and never under 300 m
+    rad = float(max(300.0, round((gap or 300.0) / 50.0) * 50.0))
+    return {p: dict(x=float(pos[t][0]), y=float(pos[t][1]), label=t, radius_m=rad) for t, p in pages.items()}

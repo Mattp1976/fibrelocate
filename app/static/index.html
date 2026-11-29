@@ -182,7 +182,7 @@ const osm=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:
 const light=L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',{maxZoom:20,attribution:'© OpenStreetMap contributors © CARTO'});
 L.control.layers({'OpenStreetMap':osm,'Light':light},{}, {position:'topright'}).addTo(map);
 let scaleCtl=L.control.scale({imperial:region==='us'}).addTo(map);
-let overlay=null,kitLayer=L.layerGroup().addTo(map),routeLayer=L.layerGroup().addTo(map),cpLayer=L.layerGroup().addTo(map);
+let overlay=null,kitLayer=L.layerGroup().addTo(map),routeLayer=L.layerGroup().addTo(map),cpLayer=L.layerGroup().addTo(map),approxLayer=L.layerGroup().addTo(map);
 const markers=new Map();
 // ---------- health ----------
 let healthT=null;
@@ -250,6 +250,7 @@ async function loadJobs(){
   return '<div class="job'+(m.id===sel?' on':'')+'" data-id="'+m.id+'" tabindex="0"><div class="f">'+esc(m.file)+pg+'</div><div class="s">'+pill(m)+' '+st+(m.n_elements!=null&&m.status!=='running'?' · '+m.n_elements+' items':'')+(m.edited?' · edited':'')+'</div>'+
    (done(m)&&m.placed?'<div class="how'+(m.placed.low_conf?' low':'')+'">'+esc(howLine(m.placed))+'</div>':'')+
    (done(m)&&m.accuracy?'<div class="how'+(m.accuracy.method==='kerb'?' kerb':'')+'">'+esc(accLine(m.accuracy))+'</div>':'')+
+   (done(m)&&approxOf(m)?'<div class="how low">Within about '+approxOf(m).radius_m+' m, from the cover\'s key map. Not placed.</div>':'')+
    (done(m)&&m.set_busy?'<div class="how"><span class="spin"></span>'+esc(m.set_busy)+'</div>':'')+'</div>'}).join(''):'<div class="pad note">No '+(US()?'US':'UK')+' drawings yet. Upload a PDF, scan or DXF.</div>';
  $('empty').hidden=!!jobs.length;$('views').hidden=!jobs.length;
  const busy=allJobs.some(m=>m.status==='queued'||m.status==='running'||m.set_busy);
@@ -263,7 +264,8 @@ const label=s=>({located:'Located',uncertain:'Uncertain',failed:'Not located',er
 const done=m=>m.status!=='running'&&m.status!=='queued';
 // a sheet placed only from its neighbour is shown differently from one its own street names confirm
 const lowc=m=>m.status==='located'&&m.placed&&m.placed.low_conf;
-const pill=m=>'<span class="pill '+(lowc(m)?'lowc':esc(m.status))+'">'+esc(lowc(m)?'Located · lower confidence':label(m.status))+'</span>';
+const approxOf=m=>m&&m.approx&&(m.status==='failed'||m.status==='uncertain')?m.approx:null;
+const pill=m=>approxOf(m)?'<span class="pill uncertain">Approximate position</span>':'<span class="pill '+(lowc(m)?'lowc':esc(m.status))+'">'+esc(lowc(m)?'Located · lower confidence':label(m.status))+'</span>';
 // placement method and expected accuracy (kerb fit or street map only), as worked out by the server
 const accLine=a=>(a.method_text||'')+(a.accuracy_text?' · '+a.accuracy_text.replace(/^Expected accuracy: /,'').replace(/\.$/,''):'');
 const accBox=a=>'<div class="howbox acc'+(a.method==='kerb'?' kerb':'')+'"><b>'+esc(a.method_text||'Placement')+'</b><br>'+esc(a.accuracy_text||'')+(a.detail?'<br><span class="note">'+esc(a.detail)+'</span>':'')+(a.licence_note?'<br><span class="note">'+esc(a.licence_note)+'</span>':'')+'</div>';
@@ -289,6 +291,11 @@ function drawMap(fit){
  kitLayer.clearLayers();routeLayer.clearLayers();markers.clear();
  if(overlay){map.removeLayer(overlay);overlay=null}
  const m=cur.meta;
+ approxLayer.clearLayers();
+ const ap=approxOf(m);
+ if(ap){L.circle([ap.lat,ap.lon],{radius:ap.radius_m,color:'#b45309',weight:2,dashArray:'6 6',fillOpacity:.08,interactive:false}).addTo(approxLayer);
+  L.circleMarker([ap.lat,ap.lon],{radius:4,color:'#b45309',fillOpacity:1,interactive:false}).addTo(approxLayer);
+  if(fit&&!m.overlay){map.fitBounds(L.latLng(ap.lat,ap.lon).toBounds(ap.radius_m*3));fit=false}}
  if(m.overlay){overlay=L.imageOverlay('/api/jobs/'+m.id+'/overlay.png?t='+(m.finished||0),m.overlay.bounds,{opacity:$('op').value/100,interactive:false}).addTo(map)}
  for(const f of features()){
   const p=f.properties;
@@ -395,6 +402,7 @@ function renderDetail(){
  const st=m.status;
  let head='<div class="pad"><h2 style="overflow-wrap:anywhere">'+esc(m.file)+(m.n_pages>1?' · sheet '+(m.page+1):'')+'</h2>'+pill(m)+(m.near?' <span class="note">near '+esc(m.near.name)+'</span>':'')+
  (m.placed?'<div class="howbox'+(m.placed.low_conf?' low':'')+'"><b>'+(m.placed.how==='set_aside'?'Set aside':(m.placed.low_conf?'How it was placed (lower confidence)':'How it was placed'))+'</b><br>'+esc(m.placed.text)+(m.placed.how==='set_aside'?' Add a hint or fix it by hand.':'')+'</div>':'')+
+ (approxOf(m)?'<div class="howbox low"><b>Approximate position</b><br>'+esc(approxOf(m).text)+' The dashed circle on the map shows it.</div>':'')+
  (m.accuracy?accBox(m.accuracy):'')+
  (m.set_busy?'<p class="note"><span class="spin"></span>'+esc(m.set_busy)+'. Its position may still change.</p>':'')+
  (m.set_note&&!m.set_busy?'<p class="note">'+esc(m.set_note)+' <button class="btn sm" id="setagain" type="button" title="Use this after fixing a sheet by hand or re-running one: the other sheets are placed again from it">Check the set again</button></p>':'')+
